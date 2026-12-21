@@ -203,9 +203,449 @@ __attribute__((swift_name("EventListenerInterface")))
 - (void)onEventEventType:(BbnativesharedEventName *)eventType data:(NSDictionary<NSString *, id> * _Nullable)data __attribute__((swift_name("onEvent(eventType:data:)")));
 @end
 
+
+/**
+ * A scope in which coroutines run.
+ *
+ * A coroutine scope allows managing the lifecycles of several coroutines simultaneously
+ * and setting the execution properties with which coroutines (its "children") are launched.
+ *
+ * Execution properties are [CoroutineContext.Element] values that may affect the behavior of
+ * `kotlinx.coroutines`—for example, which thread pool a coroutine should run on.
+ * See a more detailed explanation of coroutine context elements in a separate section below.
+ *
+ * A set of rules called "structured concurrency" ensures that the lifecycles of children
+ * are nested inside the lifecycles of their parent scopes.
+ * For example, if a scope is cancelled, all coroutines in it are cancelled too, and the scope itself
+ * cannot be completed until all its children are completed.
+ * See a more detailed explanation of structured concurrency in a separate section below.
+ *
+ * ## Using coroutine scopes
+ *
+ * The methods of this interface are not intended to be called directly.
+ * Instead, a [CoroutineScope] is passed as a receiver to the coroutine builders such as [launch] and [async]
+ * and affects the execution properties and lifetimes of the created coroutines.
+ *
+ * ## Coroutine context elements
+ *
+ * A [CoroutineScope] is defined by a set of [CoroutineContext] elements, one of which is typically a [Job],
+ * described in the section on structured concurrency and responsible for managing lifetimes of coroutines.
+ *
+ * Other coroutine context elements include, but are not limited to, the following:
+ *
+ * - The scheduling policy, represented by a [CoroutineDispatcher] element.
+ *   Some commonly used dispatchers are provided in the [Dispatchers] object.
+ * - [CoroutineExceptionHandler] that defines how to handle coroutine failures that cannot
+ *   be propagated to any other coroutine.
+ * - A [CoroutineName] element that can be used to name coroutines for debugging purposes.
+ * - On the JVM, a `ThreadContextElement` ensures that a specific thread-local value gets set on the thread
+ *   that executes the coroutine.
+ *
+ * ## Obtaining a coroutine scope
+ *
+ * Manual implementations of this interface are not recommended.
+ * Instead, a [CoroutineScope] should be obtained in a way that reflects the
+ * intended structured concurrency relationships.
+ *
+ * ### Lexical scopes
+ *
+ * [coroutineScope] and [supervisorScope] functions can be called in any `suspend` function to define a scope
+ * lexically, ensuring that all coroutines launched in this scope complete by the time the scope-limiting
+ * function exits.
+ *
+ * ```
+ * suspend fun doSomething() = coroutineScope { // scope `A`
+ *     repeat(5) { outer ->
+ *         // spawn a new coroutine in the scope `A`
+ *         launch {
+ *             println("Coroutine $outer started")
+ *             coroutineScope { // scope `B`, separate for each `outer` coroutine
+ *                 repeat(5) { inner ->
+ *                     // spawn a new coroutine in the scope `B`
+ *                     launch {
+ *                         println("Coroutine $outer.$inner started")
+ *                         delay(10.milliseconds)
+ *                         println("Coroutine $outer.$inner finished")
+ *                     }
+ *                 }
+ *             }
+ *             // will only exit once all `Coroutine $outer.X finished` messages are printed
+ *             println("Coroutine $outer finished")
+ *         }
+ *     }
+ * } // will only exit once all `Coroutine X finished` messages are printed
+ * ```
+ *
+ * This is the preferred way to create a [CoroutineScope].
+ *
+ * ### `CoroutineScope` constructor function
+ *
+ * When the lifecycle of the scope is not limited lexically
+ * (for example, when coroutines should outlive the function that creates them)
+ * but is tied to the lifecycle of some entity, the [CoroutineScope] constructor function can be used
+ * to define a personal scope for the entity. This scope should be stored as a field in the entity.
+ *
+ * **The key part of using a custom `CoroutineScope` is cancelling it at the end of the lifecycle.**
+ * The [CoroutineScope.cancel] extension function shall be used when the entity launching coroutines
+ * is no longer needed. It cancels all the coroutines that might still be running on its behalf.
+ *
+ * ```
+ * class MyEntity(scope: CoroutineScope? = null): AutoCloseable {
+ *    // careful: do not write `get() =` here by accident!
+ *    private val scope = scope ?: CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, e ->
+ *        println("Error in coroutine: $e")
+ *    })
+ *
+ *    fun doSomethingWhileEntityExists() = scope.launch {
+ *        while (true) {
+ *            // do some work
+ *            delay(50.milliseconds)
+ *            println("Doing something")
+ *        }
+ *    }
+ *
+ *    override fun close() {
+ *        // cancel all computations related to this entity
+ *        scope.cancel()
+ *    }
+ * }
+ *
+ * fun main() {
+ *     MyEntity().use { entity ->
+ *         entity.doSomethingWhileEntityExists()
+ *         Thread.sleep(200)
+ *     }
+ * }
+ * ```
+ *
+ * Usually, a custom [CoroutineScope] should be created with a [SupervisorJob] and
+ * a [CoroutineExceptionHandler] to handle exceptions in child coroutines.
+ * See the documentation for the [CoroutineScope] constructor function for more details.
+ * Also note that `MyEntity` accepts the `scope` parameter that can be used to pass a custom scope for testing.
+ *
+ * Sometimes, coroutine-aware frameworks provide [CoroutineScope] instances like this out of the box.
+ * For example, on Android, all entities with a lifecycle and all `ViewModel` instances expose a [CoroutineScope]:
+ * see [the corresponding documentation](https://developer.android.com/topic/libraries/architecture/coroutines).
+ *
+ * ### Taking another view of an existing scope
+ *
+ * Occasionally, several coroutines need to be launched with the same additional [CoroutineContext] that is not
+ * present in the original scope.
+ * In this case, the [CoroutineScope.plus] operator can be used to create a new view of an existing scope:
+ *
+ * ```
+ * coroutineScope {
+ *     val sameScopeButInUiThread = this + Dispatchers.Main
+ *     sameScopeButInUiThread.launch {
+ *         println("Running on the main thread")
+ *     }
+ *     launch {
+ *         println("This will run using the original dispatcher")
+ *     }
+ *     sameScopeButInUiThread.launch {
+ *         println("And this will also run on the main thread")
+ *     }
+ * }
+ * ```
+ *
+ * The lifecycle of the new scope is the same as the original one, but the context includes new elements.
+ *
+ * ### Application lifecycle scope
+ *
+ * [GlobalScope] is a [CoroutineScope] that has the lifetime of the whole application.
+ * Although it is convenient for launching top-level coroutines that are not tied to the lifecycle of any entity,
+ * it is easy to misuse it and create memory or resource leaks when a coroutine actually should be tied
+ * to the lifecycle of some entity.
+ *
+ * ```
+ * GlobalScope.launch(CoroutineExceptionHandler { _, e ->
+ *     println("Error in coroutine: $e")
+ * }) {
+ *    while (true) {
+ *        println("I will be running forever, you cannot stop me!")
+ *        delay(1.seconds)
+ *    }
+ * }
+ * ```
+ *
+ * ### `by`-delegation
+ *
+ * When the approaches listed above are not applicable and a custom [CoroutineScope] implementation is needed,
+ * it is recommended to use `by`-delegation to implement the interface:
+ *
+ * ```
+ * class MyEntity : CoroutineScope by CoroutineScope(
+ *     SupervisorJob() + Dispatchers.Main + CoroutineExceptionHandler { _, e ->
+ *         println("Error in coroutine: $e")
+ *     }
+ * )
+ * ```
+ *
+ * ## Structured concurrency in detail
+ *
+ * ### Overview
+ *
+ * *Structured concurrency* is an approach to concurrent programming that attempts to clarify the lifecycles of
+ * concurrent operations and to make them easier to reason about.
+ *
+ * Skim the following motivating example:
+ *
+ * ```
+ * suspend fun downloadFile(url: String): ByteArray {
+ *     return withContext(Dispatchers.IO) {
+ *         // this code will execute on a thread for blocking work
+ *         val file = byteArrayOf()
+ *         // download the file
+ *         file
+ *     }
+ * }
+ *
+ * suspend fun downloadAndCompareTwoFiles() {
+ *     coroutineScope {
+ *         val file1 = async {
+ *             // if this fails, everything else quickly fails too
+ *             downloadFile("http://example.com/file1")
+ *         }
+ *         val file2 = async {
+ *             downloadFile("http://example.com/file2")
+ *         }
+ *         launch(Dispatchers.Main) {
+ *             // create a separate coroutine on the UI thread
+ *             if (file1.await().contentEquals(file2.await())) {
+ *                 uiShow("Files are equal")
+ *             } else {
+ *                 uiShow("Files are not equal")
+ *             }
+ *         }
+ *     }
+ *     // this line will only run once all the coroutines created above
+ *     // finish their work or get cancelled
+ * }
+ * ```
+ *
+ * In this example, two asynchronous operations are launched in parallel to download two files.
+ * If one of the files fails to download, the other one is cancelled too, and the whole operation fails.
+ * The `coroutineScope` function will not return until all the coroutines inside it are completed or cancelled.
+ * In addition, it is possible to cancel the coroutine calling `downloadAndCompareTwoFiles`, and all the coroutines
+ * inside it will be cancelled too.
+ *
+ * Without structured concurrency, ensuring that no resource leaks occur by the end of the operation and that
+ * the operation responds promptly to failure and cancellation requests is challenging.
+ * With structured concurrency, this orchestration is done automatically by the coroutine library,
+ * and it is enough to specify the relationships between operations declaratively, as shown in the example,
+ * without being overwhelmed by intricate inter-thread communications.
+ *
+ * ### Specifics
+ *
+ * Coroutines and [CoroutineScope] instances have an associated lifecycle.
+ * A runtime representation of a lifecycle in `kotlinx.coroutines` is called a [Job].
+ * [Job] instances form a hierarchy of parent-child relationships,
+ * and the [Job] of every coroutine spawned in a [CoroutineScope] is a child of the [Job] of that scope.
+ * This is often shortened to saying that the coroutine is the scope's child.
+ *
+ * See the [Job] documentation for a detailed explanation of the lifecycle stages.
+ *
+ * ```
+ * coroutineScope {
+ *     val job = coroutineContext[Job]
+ *     val childJob = launch { }
+ *     check(job === childJob.parent)
+ * }
+ * ```
+ *
+ * Because every coroutine has a lifecycle represented by a [Job], a [CoroutineScope] can be associated with it.
+ * Most coroutine builders in `kotlinx.coroutines` expose the [CoroutineScope] of the coroutine on creation:
+ *
+ * ```
+ * coroutineScope { // this block has a `CoroutineScope` receiver
+ *     val parentScope = this
+ *     var grandChildFinished = false
+ *     val childJob = launch {
+ *         // this block has a `CoroutineScope` receiver, too
+ *         val childScope = this
+ *         check(childScope.coroutineContext[Job]?.parent
+ *             === parentScope.coroutineContext[Job])
+ *         launch {
+ *             // This block also has a `CoroutineScope` receiver!
+ *             val grandChildScope = this
+ *             check(grandChildScope.coroutineContext[Job]?.parent
+ *                 === childScope.coroutineContext[Job])
+ *             delay(100.milliseconds)
+ *             grandChildFinished = true
+ *         }
+ *         // Because the grandchild coroutine
+ *         // is a child of the child coroutine,
+ *         // the child coroutine will not complete
+ *         // until the grandchild coroutine does.
+ *     }
+ *     // Await completion of the child coroutine,
+ *     // and therefore the grandchild coroutine too.
+ *     childJob.join()
+ *     check(grandChildFinished)
+ * }
+ * ```
+ *
+ * Such a [CoroutineScope] receiver is provided for [launch], [async], and other coroutine builders,
+ * as well as for lexically scoping functions like [coroutineScope], [supervisorScope], and [withContext].
+ * Each of these [CoroutineScope] instances is tied to the lifecycle of the code block it runs in.
+ *
+ * Like the example above shows, a coroutine does not complete until all its children are completed.
+ * This means that [Job.join] on a [launch] or [async] result or [Deferred.await] on an [async] result
+ * will not return until all the children of that coroutine are completed.
+ * Likewise, lexically scoping functions like [coroutineScope] and [withContext] will not return
+ * until all the coroutines launched in them are completed.
+ *
+ * #### Interactions between coroutines
+ *
+ * See the [Job] documentation for a detailed explanation of interactions between [Job] values.
+ * Below is a summary of the most important points for structuring code in day-to-day usage.
+ *
+ * A coroutine cannot reach the final state until all its children have reached their final states.
+ * See the example above.
+ *
+ * If a [CoroutineScope] is cancelled (either explicitly or because it corresponds to some coroutine that failed
+ * with an exception), all its children are cancelled too:
+ *
+ * ```
+ * val scope = CoroutineScope(
+ *     SupervisorJob() + CoroutineExceptionHandler { _, e -> }
+ * )
+ * val job = scope.launch {
+ *      // this coroutine will be cancelled
+ *      awaitCancellation()
+ * }
+ * scope.cancel() // comment this out for the line below to hang
+ * job.join() // finishes normally
+ * ```
+ *
+ * A failure of a child coroutine causes the parent to fail with the same exception if all of the following conditions
+ * are met:
+ * 1. The exception is not a [CancellationException].
+ * 2. The failed child coroutine was not created with lexically scoped coroutine builders
+ *    like [coroutineScope] or [withContext].
+ * 3. The parent coroutine's [Job] is not a [SupervisorJob].
+ *
+ * The same logic applies recursively to the parent of the parent, etc.
+ * Example:
+ *
+ * ```
+ * check(
+ *     runCatching {
+ *         coroutineScope {
+ *             launch {
+ *                 // This cancels the `coroutineScope` coroutine, since
+ *                 // 1. The coroutine fails with a non-`CancellationException` exception,
+ *                 // 2. `launch` is not a lexically scoped coroutine builder,
+ *                 // 3. `coroutineScope` has a non-supervisor `Job`
+ *                 throw IllegalStateException()
+ *             }
+ *             launch {
+ *                 // this coroutine will be cancelled
+ *                 // when the parent gets cancelled
+ *                 awaitCancellation()
+ *             }
+ *         }
+ *     }.exceptionOrNull()
+ *     is IllegalStateException
+ * )
+ * // The currently running coroutine will *not* be cancelled
+ * // because the failed coroutine (`coroutineScope`) is lexically scoped.
+ * check(currentCoroutineContext().isActive)
+ * ```
+ *
+ * Child jobs can lead to the failure of the parent even if the parent has already finished its work
+ * and was ready to return a value:
+ *
+ * ```
+ * val deferred = GlobalScope.async {
+ *     launch {
+ *         delay(100.milliseconds)
+ *         throw IllegalStateException()
+ *     }
+ *     10 // this value will be lost!
+ * }
+ * check(
+ *     runCatching { deferred.await() }.exceptionOrNull()
+ *     is IllegalStateException
+ * )
+ * ```
+ *
+ * If several coroutines fail with non-[CancellationException] exceptions,
+ * the first observed failure will be propagated, and the rest will be attached to it as
+ * [suppressed exceptions][Throwable.suppressedExceptions].
+ *
+ * Failing with a [CancellationException] only cancels the coroutine itself and its children.
+ * It does not affect the parent or sibling coroutines and is not considered a failure.
+ *
+ * ### How-to: stop failures of child coroutines from cancelling other coroutines
+ *
+ * If not affecting the [CoroutineScope] on a failure in a child coroutine is the desired behaviour,
+ * then a [SupervisorJob] should be used instead of `Job()` when constructing the scope:
+ *
+ * ```
+ * val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + CoroutineExceptionHandler { _, e ->
+ *     println("Coroutine failed with exception $e")
+ * })
+ * val failingCoroutine = scope.launch(Dispatchers.IO) {
+ *     throw IllegalStateException("This exception will not cancel the scope")
+ * }
+ * failingCoroutine.join()
+ * scope.launch(Dispatchers.IO) {
+ *     println("This coroutine is active! See: ${isActive}")
+ * }
+ * ```
+ *
+ * Likewise, [supervisorScope] can replace [coroutineScope]:
+ *
+ * ```
+ * supervisorScope {
+ *     val failingCoroutine = launch(CoroutineExceptionHandler { _, e ->
+ *         println("Coroutine failed with exception $e")
+ *     }) {
+ *         throw IllegalStateException("This exception will not cancel the scope")
+ *     }
+ *     failingCoroutine.join()
+ *     launch {
+ *         println("This coroutine is active! See: ${isActive}")
+ *     }
+ * }
+ * ```
+ *
+ * ### How-to: prevent a child coroutine from being cancelled
+ *
+ * Sometimes, you may want to run a coroutine even if the parent coroutine is cancelled.
+ * This pattern provides a way to achieve that:
+ *
+ * ```
+ * scope.launch(start = CoroutineStart.ATOMIC) {
+ *     // Do not move `NonCancellable` to the `context` argument of `launch`!
+ *     withContext(NonCancellable) {
+ *         // This code will run even if the parent coroutine is cancelled
+ *     }
+ * }
+ * ```
+ *
+ * [CoroutineStart.ATOMIC] ensures that the new coroutine is not cancelled until it at least started to execute.
+ * [NonCancellable] in [withContext] ensures that the code inside the block is executed even if the coroutine
+ * created by [launch] is cancelled.
+ */
 __attribute__((swift_name("Kotlinx_coroutines_coreCoroutineScope")))
 @protocol BbnativesharedKotlinx_coroutines_coreCoroutineScope
 @required
+
+/**
+ * The context of this scope.
+ *
+ * The context represents various execution properties of the coroutines launched in this scope,
+ * such as the [dispatcher][CoroutineDispatcher] or
+ * the [procedure for handling exceptions without a propagation path][CoroutineExceptionHandler].
+ * Except [GlobalScope], a [job][Job] instance for enforcing structured concurrency
+ * must also be present in the context of every [CoroutineScope].
+ * See the documentation of [CoroutineScope] for details.
+ *
+ * Accessing this property in general code is not recommended for any purposes
+ * except accessing the [Job] instance for advanced usages.
+ */
 @property (readonly) id<BbnativesharedKotlinCoroutineContext> coroutineContext __attribute__((swift_name("coroutineContext")));
 @end
 
@@ -339,7 +779,7 @@ __attribute__((swift_name("FontResolver")))
  * [resolveAsync] with [DEFAULT_TIMEOUT_MS]. Exists because Kotlin default arguments are
  * invisible to Objective-C, so Swift cannot omit `timeoutMs` on the call above.
  */
-- (void)resolveAsyncSpec:(BbnativesharedFontSpec *)spec onResult:(void (^)(BbnativesharedFontResolution *resolution))onResult __attribute__((swift_name("resolveAsync(spec:onResult:)")));
+- (void)resolveAsyncSpec:(BbnativesharedFontSpec *)spec onResult:(void (^)(BbnativesharedFontResolution *))onResult __attribute__((swift_name("resolveAsync(spec:onResult:)")));
 
 /**
  * Fire-and-forget resolution of one spec. Calls [onResult] immediately, on the calling thread,
@@ -351,13 +791,13 @@ __attribute__((swift_name("FontResolver")))
  * survive its owner being gone - both SDKs check the view is still attached before they
  * register a font.
  */
-- (void)resolveAsyncSpec:(BbnativesharedFontSpec *)spec timeoutMs:(int64_t)timeoutMs onResult:(void (^)(BbnativesharedFontResolution *resolution))onResult __attribute__((swift_name("resolveAsync(spec:timeoutMs:onResult:)")));
+- (void)resolveAsyncSpec:(BbnativesharedFontSpec *)spec timeoutMs:(int64_t)timeoutMs onResult:(void (^)(BbnativesharedFontResolution *))onResult __attribute__((swift_name("resolveAsync(spec:timeoutMs:onResult:)")));
 
 /**
  * [resolveBoth] with [DEFAULT_TIMEOUT_MS]. Exists because Kotlin default arguments are
  * invisible to Objective-C, so Swift cannot omit `timeoutMs` on the call above.
  */
-- (void)resolveBothHeading:(BbnativesharedFontSpec *)heading body:(BbnativesharedFontSpec *)body onResult:(void (^)(BbnativesharedFontResolution *heading, BbnativesharedFontResolution *body))onResult __attribute__((swift_name("resolveBoth(heading:body:onResult:)")));
+- (void)resolveBothHeading:(BbnativesharedFontSpec *)heading body:(BbnativesharedFontSpec *)body onResult:(void (^)(BbnativesharedFontResolution *, BbnativesharedFontResolution *))onResult __attribute__((swift_name("resolveBoth(heading:body:onResult:)")));
 
 /**
  * Both roles at once: [heading] and [body] resolve concurrently and are reported in a single
@@ -376,7 +816,7 @@ __attribute__((swift_name("FontResolver")))
  * use, so the guard belongs to the caller: check the view is still attached before registering
  * a font.
  */
-- (void)resolveBothHeading:(BbnativesharedFontSpec *)heading body:(BbnativesharedFontSpec *)body timeoutMs:(int64_t)timeoutMs onResult:(void (^)(BbnativesharedFontResolution *heading, BbnativesharedFontResolution *body))onResult __attribute__((swift_name("resolveBoth(heading:body:timeoutMs:onResult:)")));
+- (void)resolveBothHeading:(BbnativesharedFontSpec *)heading body:(BbnativesharedFontSpec *)body timeoutMs:(int64_t)timeoutMs onResult:(void (^)(BbnativesharedFontResolution *, BbnativesharedFontResolution *))onResult __attribute__((swift_name("resolveBoth(heading:body:timeoutMs:onResult:)")));
 
 /**
  * The resolution for [spec] if it can be answered without any i/o beyond a synchronous cache
@@ -673,7 +1113,7 @@ __attribute__((swift_name("ShortsEngine.Companion")))
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 + (instancetype)companion __attribute__((swift_name("init()")));
 @property (class, readonly, getter=shared) BbnativesharedShortsEngineCompanion *shared __attribute__((swift_name("shared")));
-- (int32_t)findIndexForItemIdList:(NSMutableArray<id<BbnativesharedContentItemInterface>> * _Nullable)list itemId:(NSString * _Nullable)itemId __attribute__((swift_name("findIndexForItemId(list:itemId:)")));
+- (int32_t)findIndexForItemIdList:(NSArray<id<BbnativesharedContentItemInterface>> * _Nullable)list itemId:(NSString * _Nullable)itemId __attribute__((swift_name("findIndexForItemId(list:itemId:)")));
 @property (readonly) NSString *TAG __attribute__((swift_name("TAG")));
 @end
 
@@ -960,6 +1400,13 @@ __attribute__((swift_name("ProgramController")))
 - (void)setSubtitleId:(NSString *)id __attribute__((swift_name("setSubtitle(id:)")));
 - (void)setVideoTrackVideoTrackId:(NSString *)videoTrackId __attribute__((swift_name("setVideoTrack(videoTrackId:)")));
 - (void)skipAd __attribute__((swift_name("skipAd()")));
+
+/**
+ * Skips the ad and, once it has ended, continues with [continueWith] instead of the item after the ad.
+ * Shorts pass the item the viewer swiped to, so a swipe off an ad keeps its direction. Only applies while
+ * an ad slot is the current clip, outside a project, and when [continueWith] is in the content list.
+ */
+- (void)skipAdContinueWith:(id<BbnativesharedContentItemInterface> _Nullable)continueWith __attribute__((swift_name("skipAd(continueWith:)")));
 - (void)spliceIntoContentListSplicePosition:(int32_t)splicePosition items:(NSArray<id<BbnativesharedContentItemInterface>> *)items __attribute__((swift_name("spliceIntoContentList(splicePosition:items:)")));
 - (void)spliceOutoffContentListSplicePosition:(int32_t)splicePosition __attribute__((swift_name("spliceOutoffContentList(splicePosition:)")));
 
@@ -1135,9 +1582,9 @@ __attribute__((swift_name("ContentLoader")))
 + (instancetype)new __attribute__((availability(swift, unavailable, message="use object initializers instead")));
 @property (class, readonly, getter=companion) BbnativesharedContentLoaderCompanion *companion __attribute__((swift_name("companion")));
 - (void)__destruct __attribute__((swift_name("__destruct()")));
-- (void)getContentFromJsonUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(id<BbnativesharedContentItemInterface> contentItem))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *error))onFailure __attribute__((swift_name("getContentFromJsonUrl(jsonUrl:onSuccess:onFailure:)")));
-- (void)getJsonStringFromUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *jsonString))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *error))onFailure __attribute__((swift_name("getJsonStringFromUrl(jsonUrl:onSuccess:onFailure:)")));
-- (void)getObjectFromJsonUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(id _Nullable retObject))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *error))onFailure __attribute__((swift_name("getObjectFromJsonUrl(jsonUrl:onSuccess:onFailure:)")));
+- (void)getContentFromJsonUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(id<BbnativesharedContentItemInterface>))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *))onFailure __attribute__((swift_name("getContentFromJsonUrl(jsonUrl:onSuccess:onFailure:)")));
+- (void)getJsonStringFromUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *))onFailure __attribute__((swift_name("getJsonStringFromUrl(jsonUrl:onSuccess:onFailure:)")));
+- (void)getObjectFromJsonUrlJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(id _Nullable))onSuccess onFailure:(void (^)(BbnativesharedKotlinException *))onFailure __attribute__((swift_name("getObjectFromJsonUrl(jsonUrl:onSuccess:onFailure:)")));
 
 /** The app's jwt / rpcToken, sent on every request of this loader to a Blue Billywig origin (#20857). */
 @property BbnativesharedContentAuth * _Nullable contentAuth __attribute__((swift_name("contentAuth")));
@@ -1807,7 +2254,7 @@ __attribute__((swift_name("FontFileStoreInterface")))
  * touches its owner from the callback must survive that, and the shared module simply drops
  * the bytes it has nobody left to hand them to.
  */
-- (void)downloadKey:(NSString *)key url:(NSString *)url onSuccess:(void (^)(BbnativesharedFontFileEntry *entry))onSuccess onFailure:(void (^)(NSString *error))onFailure __attribute__((swift_name("download(key:url:onSuccess:onFailure:)")));
+- (void)downloadKey:(NSString *)key url:(NSString *)url onSuccess:(void (^)(BbnativesharedFontFileEntry *))onSuccess onFailure:(void (^)(NSString *))onFailure __attribute__((swift_name("download(key:url:onSuccess:onFailure:)")));
 
 /** Write [contents] under [key], replacing what was there. Returns null when it failed. */
 - (BbnativesharedFontFileEntry * _Nullable)putKey:(NSString *)key contents:(BbnativesharedKotlinByteArray *)contents __attribute__((swift_name("put(key:contents:)")));
@@ -1844,14 +2291,14 @@ __attribute__((swift_name("NetworkInterface")))
 @protocol BbnativesharedNetworkInterface
 @required
 - (void)__destruct __attribute__((swift_name("__destruct()")));
-- (void)getJsonStringJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *retObject))onSuccess onFailure:(void (^)(BbnativesharedBoolean *error))onFailure __attribute__((swift_name("getJsonString(jsonUrl:onSuccess:onFailure:)")));
-- (void)getJsonStringAndHeadersJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *retObject, NSDictionary<NSString *, NSArray<NSString *> *> *responseHeaders))onSuccess onFailure:(void (^)(BbnativesharedBoolean *error))onFailure __attribute__((swift_name("getJsonStringAndHeaders(jsonUrl:onSuccess:onFailure:)")));
+- (void)getJsonStringJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *))onSuccess onFailure:(void (^)(BbnativesharedBoolean *))onFailure __attribute__((swift_name("getJsonString(jsonUrl:onSuccess:onFailure:)")));
+- (void)getJsonStringAndHeadersJsonUrl:(NSString *)jsonUrl onSuccess:(void (^)(NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *))onSuccess onFailure:(void (^)(BbnativesharedBoolean *))onFailure __attribute__((swift_name("getJsonStringAndHeaders(jsonUrl:onSuccess:onFailure:)")));
 
 /**
  * [getJsonStringAndHeaders] with the app's content-protection headers; see [getJsonStringWithAuth]
  * for the redirect rule. No default, for the same reason.
  */
-- (void)getJsonStringAndHeadersWithAuthJsonUrl:(NSString *)jsonUrl authHeaders:(NSDictionary<NSString *, NSString *> *)authHeaders onSuccess:(void (^)(NSString *retObject, NSDictionary<NSString *, NSArray<NSString *> *> *responseHeaders))onSuccess onFailure:(void (^)(BbnativesharedBoolean *error))onFailure __attribute__((swift_name("getJsonStringAndHeadersWithAuth(jsonUrl:authHeaders:onSuccess:onFailure:)")));
+- (void)getJsonStringAndHeadersWithAuthJsonUrl:(NSString *)jsonUrl authHeaders:(NSDictionary<NSString *, NSString *> *)authHeaders onSuccess:(void (^)(NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *))onSuccess onFailure:(void (^)(BbnativesharedBoolean *))onFailure __attribute__((swift_name("getJsonStringAndHeadersWithAuth(jsonUrl:authHeaders:onSuccess:onFailure:)")));
 
 /**
  * [getJsonString] with the app's content-protection headers (see
@@ -1863,8 +2310,8 @@ __attribute__((swift_name("NetworkInterface")))
  * which drops [authHeaders] without a trace and brings back the black player this exists for.
  * An implementation that does not override it must fail to compile.
  */
-- (void)getJsonStringWithAuthJsonUrl:(NSString *)jsonUrl authHeaders:(NSDictionary<NSString *, NSString *> *)authHeaders onSuccess:(void (^)(NSString *retObject))onSuccess onFailure:(void (^)(BbnativesharedBoolean *error))onFailure __attribute__((swift_name("getJsonStringWithAuth(jsonUrl:authHeaders:onSuccess:onFailure:)")));
-- (void)logStatsUrl:(NSString *)url onSuccess:(void (^)(void))onSuccess onFailure:(void (^)(BbnativesharedBoolean *error))onFailure __attribute__((swift_name("logStats(url:onSuccess:onFailure:)")));
+- (void)getJsonStringWithAuthJsonUrl:(NSString *)jsonUrl authHeaders:(NSDictionary<NSString *, NSString *> *)authHeaders onSuccess:(void (^)(NSString *))onSuccess onFailure:(void (^)(BbnativesharedBoolean *))onFailure __attribute__((swift_name("getJsonStringWithAuth(jsonUrl:authHeaders:onSuccess:onFailure:)")));
+- (void)logStatsUrl:(NSString *)url onSuccess:(void (^)(void))onSuccess onFailure:(void (^)(BbnativesharedBoolean *))onFailure __attribute__((swift_name("logStats(url:onSuccess:onFailure:)")));
 @end
 
 
@@ -4888,24 +5335,389 @@ __attribute__((swift_name("KotlinContinuationInterceptor")))
 - (void)releaseInterceptedContinuationContinuation:(id<BbnativesharedKotlinContinuation>)continuation __attribute__((swift_name("releaseInterceptedContinuation(continuation:)")));
 @end
 
+
+/**
+ * Base class to be extended by all coroutine dispatcher implementations.
+ *
+ * If `kotlinx-coroutines` is used, it is recommended to avoid [ContinuationInterceptor] instances that are not
+ * [CoroutineDispatcher] implementations, as [CoroutineDispatcher] ensures that the
+ * debugging facilities in the [newCoroutineContext] function work properly.
+ *
+ * ## Predefined dispatchers
+ *
+ * The following standard implementations are provided by `kotlinx.coroutines` as properties on
+ * the [Dispatchers] object:
+ *
+ * - [Dispatchers.Default] is used by all standard builders if no dispatcher or any other [ContinuationInterceptor]
+ *   is specified in their context.
+ *   It uses a common pool of shared background threads.
+ *   This is an appropriate choice for compute-intensive coroutines that consume CPU resources.
+ * - `Dispatchers.IO` (available on the JVM and Native targets)
+ *   uses a shared pool of on-demand created threads and is designed for offloading of IO-intensive _blocking_
+ *   operations (like file I/O and blocking socket I/O).
+ * - [Dispatchers.Main] represents the UI thread if one is available.
+ * - [Dispatchers.Unconfined] starts coroutine execution in the current call-frame until the first suspension,
+ *   at which point the coroutine builder function returns.
+ *   When the coroutine is resumed, the thread from which it is resumed will run the coroutine code until the next
+ *   suspension, and so on.
+ *   **The `Unconfined` dispatcher should not normally be used in code**.
+ * - Calling [limitedParallelism] on any dispatcher creates a view of the dispatcher that limits the parallelism
+ *   to the given value.
+ *   This allows creating private thread pools without spawning new threads.
+ *   For example, `Dispatchers.IO.limitedParallelism(4)` creates a dispatcher that allows running at most
+ *   4 tasks in parallel, reusing the existing IO dispatcher threads.
+ * - When thread pools completely separate from [Dispatchers.Default] and `Dispatchers.IO` are required,
+ *   they can be created with `newSingleThreadContext` and `newFixedThreadPoolContext` on the JVM and Native targets.
+ * - An arbitrary `java.util.concurrent.Executor` can be converted to a dispatcher with the
+ *   `asCoroutineDispatcher` extension function.
+ *
+ * ## Dispatch procedure
+ *
+ * Typically, a dispatch procedure is performed as follows:
+ *
+ * - First, [isDispatchNeeded] is invoked to determine whether the coroutine should be dispatched
+ *   or is already in the right context.
+ * - If [isDispatchNeeded] returns `true`, the coroutine is dispatched using the [dispatch] method.
+ *   It may take a while for the dispatcher to start the task,
+ *   but the [dispatch] method itself may return immediately, before the task has even begun to execute.
+ * - If no dispatch is needed (which is the case for [Dispatchers.Main.immediate][MainCoroutineDispatcher.immediate]
+ *   when already on the main thread and for [Dispatchers.Unconfined]),
+ *   [dispatch] is typically not called,
+ *   and the coroutine is resumed in the thread performing the dispatch procedure,
+ *   forming an event loop to prevent stack overflows.
+ *   See [Dispatchers.Unconfined] for a description of event loops.
+ *
+ * This behavior may be different on the very first dispatch procedure for a given coroutine, depending on the
+ * [CoroutineStart] parameter of the coroutine builder.
+ */
 __attribute__((swift_name("Kotlinx_coroutines_coreCoroutineDispatcher")))
 @interface BbnativesharedKotlinx_coroutines_coreCoroutineDispatcher : BbnativesharedKotlinAbstractCoroutineContextElement <BbnativesharedKotlinContinuationInterceptor>
+
+/**
+ * Base class to be extended by all coroutine dispatcher implementations.
+ *
+ * If `kotlinx-coroutines` is used, it is recommended to avoid [ContinuationInterceptor] instances that are not
+ * [CoroutineDispatcher] implementations, as [CoroutineDispatcher] ensures that the
+ * debugging facilities in the [newCoroutineContext] function work properly.
+ *
+ * ## Predefined dispatchers
+ *
+ * The following standard implementations are provided by `kotlinx.coroutines` as properties on
+ * the [Dispatchers] object:
+ *
+ * - [Dispatchers.Default] is used by all standard builders if no dispatcher or any other [ContinuationInterceptor]
+ *   is specified in their context.
+ *   It uses a common pool of shared background threads.
+ *   This is an appropriate choice for compute-intensive coroutines that consume CPU resources.
+ * - `Dispatchers.IO` (available on the JVM and Native targets)
+ *   uses a shared pool of on-demand created threads and is designed for offloading of IO-intensive _blocking_
+ *   operations (like file I/O and blocking socket I/O).
+ * - [Dispatchers.Main] represents the UI thread if one is available.
+ * - [Dispatchers.Unconfined] starts coroutine execution in the current call-frame until the first suspension,
+ *   at which point the coroutine builder function returns.
+ *   When the coroutine is resumed, the thread from which it is resumed will run the coroutine code until the next
+ *   suspension, and so on.
+ *   **The `Unconfined` dispatcher should not normally be used in code**.
+ * - Calling [limitedParallelism] on any dispatcher creates a view of the dispatcher that limits the parallelism
+ *   to the given value.
+ *   This allows creating private thread pools without spawning new threads.
+ *   For example, `Dispatchers.IO.limitedParallelism(4)` creates a dispatcher that allows running at most
+ *   4 tasks in parallel, reusing the existing IO dispatcher threads.
+ * - When thread pools completely separate from [Dispatchers.Default] and `Dispatchers.IO` are required,
+ *   they can be created with `newSingleThreadContext` and `newFixedThreadPoolContext` on the JVM and Native targets.
+ * - An arbitrary `java.util.concurrent.Executor` can be converted to a dispatcher with the
+ *   `asCoroutineDispatcher` extension function.
+ *
+ * ## Dispatch procedure
+ *
+ * Typically, a dispatch procedure is performed as follows:
+ *
+ * - First, [isDispatchNeeded] is invoked to determine whether the coroutine should be dispatched
+ *   or is already in the right context.
+ * - If [isDispatchNeeded] returns `true`, the coroutine is dispatched using the [dispatch] method.
+ *   It may take a while for the dispatcher to start the task,
+ *   but the [dispatch] method itself may return immediately, before the task has even begun to execute.
+ * - If no dispatch is needed (which is the case for [Dispatchers.Main.immediate][MainCoroutineDispatcher.immediate]
+ *   when already on the main thread and for [Dispatchers.Unconfined]),
+ *   [dispatch] is typically not called,
+ *   and the coroutine is resumed in the thread performing the dispatch procedure,
+ *   forming an event loop to prevent stack overflows.
+ *   See [Dispatchers.Unconfined] for a description of event loops.
+ *
+ * This behavior may be different on the very first dispatch procedure for a given coroutine, depending on the
+ * [CoroutineStart] parameter of the coroutine builder.
+ */
 - (instancetype)init __attribute__((swift_name("init()"))) __attribute__((objc_designated_initializer));
+
+/**
+ * Base class to be extended by all coroutine dispatcher implementations.
+ *
+ * If `kotlinx-coroutines` is used, it is recommended to avoid [ContinuationInterceptor] instances that are not
+ * [CoroutineDispatcher] implementations, as [CoroutineDispatcher] ensures that the
+ * debugging facilities in the [newCoroutineContext] function work properly.
+ *
+ * ## Predefined dispatchers
+ *
+ * The following standard implementations are provided by `kotlinx.coroutines` as properties on
+ * the [Dispatchers] object:
+ *
+ * - [Dispatchers.Default] is used by all standard builders if no dispatcher or any other [ContinuationInterceptor]
+ *   is specified in their context.
+ *   It uses a common pool of shared background threads.
+ *   This is an appropriate choice for compute-intensive coroutines that consume CPU resources.
+ * - `Dispatchers.IO` (available on the JVM and Native targets)
+ *   uses a shared pool of on-demand created threads and is designed for offloading of IO-intensive _blocking_
+ *   operations (like file I/O and blocking socket I/O).
+ * - [Dispatchers.Main] represents the UI thread if one is available.
+ * - [Dispatchers.Unconfined] starts coroutine execution in the current call-frame until the first suspension,
+ *   at which point the coroutine builder function returns.
+ *   When the coroutine is resumed, the thread from which it is resumed will run the coroutine code until the next
+ *   suspension, and so on.
+ *   **The `Unconfined` dispatcher should not normally be used in code**.
+ * - Calling [limitedParallelism] on any dispatcher creates a view of the dispatcher that limits the parallelism
+ *   to the given value.
+ *   This allows creating private thread pools without spawning new threads.
+ *   For example, `Dispatchers.IO.limitedParallelism(4)` creates a dispatcher that allows running at most
+ *   4 tasks in parallel, reusing the existing IO dispatcher threads.
+ * - When thread pools completely separate from [Dispatchers.Default] and `Dispatchers.IO` are required,
+ *   they can be created with `newSingleThreadContext` and `newFixedThreadPoolContext` on the JVM and Native targets.
+ * - An arbitrary `java.util.concurrent.Executor` can be converted to a dispatcher with the
+ *   `asCoroutineDispatcher` extension function.
+ *
+ * ## Dispatch procedure
+ *
+ * Typically, a dispatch procedure is performed as follows:
+ *
+ * - First, [isDispatchNeeded] is invoked to determine whether the coroutine should be dispatched
+ *   or is already in the right context.
+ * - If [isDispatchNeeded] returns `true`, the coroutine is dispatched using the [dispatch] method.
+ *   It may take a while for the dispatcher to start the task,
+ *   but the [dispatch] method itself may return immediately, before the task has even begun to execute.
+ * - If no dispatch is needed (which is the case for [Dispatchers.Main.immediate][MainCoroutineDispatcher.immediate]
+ *   when already on the main thread and for [Dispatchers.Unconfined]),
+ *   [dispatch] is typically not called,
+ *   and the coroutine is resumed in the thread performing the dispatch procedure,
+ *   forming an event loop to prevent stack overflows.
+ *   See [Dispatchers.Unconfined] for a description of event loops.
+ *
+ * This behavior may be different on the very first dispatch procedure for a given coroutine, depending on the
+ * [CoroutineStart] parameter of the coroutine builder.
+ */
 + (instancetype)new __attribute__((availability(swift, unavailable, message="use object initializers instead")));
 - (instancetype)initWithKey:(id<BbnativesharedKotlinCoroutineContextKey>)key __attribute__((swift_name("init(key:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
 @property (class, readonly, getter=companion) BbnativesharedKotlinx_coroutines_coreCoroutineDispatcherKey *companion __attribute__((swift_name("companion")));
+
+/**
+ * Requests execution of a runnable [block].
+ * The dispatcher guarantees that [block] will eventually execute, typically by dispatching it to a thread pool
+ * or using a dedicated thread.
+ * The [context] parameter represents the context of the coroutine that is being dispatched,
+ * or [EmptyCoroutineContext] if a non-coroutine-specific [Runnable] is dispatched instead.
+ * Implementations may use [context] for additional context-specific information,
+ * such as priority, whether the dispatched coroutine can be invoked in place,
+ * coroutine name, and additional diagnostic elements.
+ *
+ * This method should guarantee that the given [block] will be eventually invoked,
+ * otherwise the system may reach a deadlock state and never leave it.
+ * The cancellation mechanism is transparent for [CoroutineDispatcher] and is managed by [block] internals.
+ *
+ * This method should generally be exception-safe. An exception thrown from this method
+ * may leave the coroutines that use this dispatcher in an inconsistent and hard-to-debug state.
+ * It is assumed that if any exceptions do get thrown from this method, then [block] will not be executed.
+ *
+ * Most implementations should avoid calling [block] in-place. Doing so may result in `StackOverflowError`
+ * when `dispatch` is invoked repeatedly, for example when [yield] is called in a loop.
+ * In order to execute a block in place, it is recommended to return `false` from [isDispatchNeeded]
+ * and delegate the `dispatch` implementation to `Dispatchers.Unconfined.dispatch` in such cases.
+ * To support this, the coroutines machinery ensures in-place execution and forms an event-loop to
+ * avoid unbound recursion.
+ *
+ * @see isDispatchNeeded
+ * @see Dispatchers.Unconfined
+ */
 - (void)dispatchContext:(id<BbnativesharedKotlinCoroutineContext>)context block:(id<BbnativesharedKotlinx_coroutines_coreRunnable>)block __attribute__((swift_name("dispatch(context:block:)")));
 
 /**
+ * Dispatches execution of a runnable `block` onto another thread in the given `context`
+ * with a hint for the dispatcher that the current dispatch is triggered by a [yield] call, so that the execution of this
+ * continuation may be delayed in favor of already dispatched coroutines.
+ *
+ * Though the `yield` marker may be passed as a part of [context], this
+ * is a separate method for performance reasons.
+ *
+ * Implementation note: this entry-point is used for `Dispatchers.IO` and [Dispatchers.Default]
+ * unerlying implementations, see overrides for this method.
+ *
+ * @suppress **This an internal API and should not be used from general code.**
+ *
  * @note annotations
  *   kotlinx.coroutines.InternalCoroutinesApi
 */
 - (void)dispatchYieldContext:(id<BbnativesharedKotlinCoroutineContext>)context block:(id<BbnativesharedKotlinx_coroutines_coreRunnable>)block __attribute__((swift_name("dispatchYield(context:block:)")));
+
+/**
+ * Returns a continuation that wraps the provided [continuation], thus intercepting all resumptions.
+ *
+ * This method should generally be exception-safe. An exception thrown from this method
+ * may leave the coroutines that use this dispatcher in the inconsistent and hard to debug state.
+ */
 - (id<BbnativesharedKotlinContinuation>)interceptContinuationContinuation:(id<BbnativesharedKotlinContinuation>)continuation __attribute__((swift_name("interceptContinuation(continuation:)")));
+
+/**
+ * Returns `true` if the execution of the coroutine should be performed with [dispatch] method.
+ * The default behavior for most dispatchers is to return `true`.
+ *
+ * If this method returns `false`, the coroutine is resumed immediately in the current thread,
+ * potentially forming an event-loop to prevent stack overflows.
+ * The event loop is an advanced topic and its implications can be found in [Dispatchers.Unconfined] documentation.
+ *
+ * The [context] parameter represents the context of the coroutine that is being dispatched,
+ * or [EmptyCoroutineContext] if a non-coroutine-specific [Runnable] is dispatched instead.
+ *
+ * A dispatcher can override this method to provide a performance optimization and avoid paying a cost of an unnecessary dispatch.
+ * E.g. [MainCoroutineDispatcher.immediate] checks whether we are already in the required UI thread in this method and avoids
+ * an additional dispatch when it is not required.
+ *
+ * While this approach can be more efficient, it is not chosen by default to provide a consistent dispatching behaviour
+ * so that users won't observe unexpected and non-consistent order of events by default.
+ *
+ * Coroutine builders like [launch][CoroutineScope.launch] and [async][CoroutineScope.async] accept an optional [CoroutineStart]
+ * parameter that allows one to optionally choose the [undispatched][CoroutineStart.UNDISPATCHED] behavior to start coroutine immediately,
+ * but to be resumed only in the provided dispatcher.
+ *
+ * This method should generally be exception-safe. An exception thrown from this method
+ * may leave the coroutines that use this dispatcher in the inconsistent and hard to debug state.
+ *
+ * @see dispatch
+ * @see Dispatchers.Unconfined
+ */
 - (BOOL)isDispatchNeededContext:(id<BbnativesharedKotlinCoroutineContext>)context __attribute__((swift_name("isDispatchNeeded(context:)")));
+
+/**
+ * Creates a view of the current dispatcher that limits the parallelism to the given [value][parallelism].
+ * The resulting view uses the original dispatcher for execution but with the guarantee that
+ * no more than [parallelism] coroutines are executed at the same time.
+ *
+ * This method does not impose restrictions on the number of views or the total sum of parallelism values,
+ * each view controls its own parallelism independently with the guarantee that the effective parallelism
+ * of all views cannot exceed the actual parallelism of the original dispatcher.
+ *
+ * The resulting dispatcher does not guarantee that the coroutines will always be dispatched on the same
+ * subset of threads, it only guarantees that at most [parallelism] coroutines are executed at the same time,
+ * and reuses threads from the original dispatchers.
+ * It does not constitute a resource -- it is a _view_ of the underlying dispatcher that can be thrown away
+ * and is not required to be closed.
+ *
+ * ### Example of usage
+ * ```
+ * // Background dispatcher for the application
+ * val dispatcher = newFixedThreadPoolContext(4, "App Background")
+ * // At most 2 threads will be processing images as it is really slow and CPU-intensive
+ * val imageProcessingDispatcher = dispatcher.limitedParallelism(2, "Image processor")
+ * // At most 3 threads will be processing JSON to avoid image processing starvation
+ * val jsonProcessingDispatcher = dispatcher.limitedParallelism(3, "Json processor")
+ * // At most 1 thread will be doing IO
+ * val fileWriterDispatcher = dispatcher.limitedParallelism(1, "File writer")
+ * ```
+ * Note how in this example the application has an executor with 4 threads, but the total sum of all limits
+ * is 6. Still, at most 4 coroutines can be executed simultaneously as each view limits only its own parallelism,
+ * and at most 4 threads can exist in the system.
+ *
+ * Note that this example was structured in such a way that it illustrates the parallelism guarantees.
+ * In practice, it is usually better to use `Dispatchers.IO` or [Dispatchers.Default] instead of creating a
+ * `dispatcher`.
+ *
+ * ### `limitedParallelism(1)` pattern
+ *
+ * One of the common patterns is confining the execution of specific tasks to a sequential execution in background
+ * with `limitedParallelism(1)` invocation.
+ * For that purpose, the implementation guarantees that sections of code between suspensions
+ * are executed sequentially and that a happens-before relation
+ * is established between them:
+ *
+ * ```
+ * val confined = Dispatchers.Default.limitedParallelism(1, "incrementDispatcher")
+ * var counter = 0
+ *
+ * // Invoked from arbitrary coroutines
+ * launch(confined) {
+ *     // This increment is sequential and race-free
+ *     ++counter
+ * }
+ * ```
+ * Note that there is no guarantee that the underlying system thread will always be the same.
+ *
+ * #### It is not a mutex!
+ *
+ * **Pitfall**: [limitedParallelism] limits how many threads can execute some code in parallel,
+ * but does not limit how many coroutines execute concurrently!
+ *
+ * For example:
+ *
+ * ```
+ * val notAMutex = Dispatchers.Default.limitedParallelism(1)
+ *
+ * repeat(3) {
+ *     launch(notAMutex) {
+ *         println("Coroutine $it entering...")
+ *         delay(20.milliseconds)
+ *         println("Coroutine $it leaving.")
+ *     }
+ * }
+ * ```
+ *
+ * The output will be similar to this:
+ *
+ * ```
+ * Coroutine 0 entering...
+ * Coroutine 1 entering...
+ * Coroutine 2 entering...
+ * Coroutine 0 leaving.
+ * Coroutine 1 leaving.
+ * Coroutine 2 leaving.
+ * ```
+ *
+ * This means that coroutines are not guaranteed to run to completion before the dispatcher starts executing
+ * code from another coroutine.
+ * The only guarantee in this example is that two `println` calls will not occur in several threads simultaneously.
+ *
+ * Use a [kotlinx.coroutines.sync.Mutex] or a [kotlinx.coroutines.sync.Semaphore] for limiting concurrency.
+ *
+ * ### Dispatchers.IO
+ *
+ * `Dispatcher.IO` is considered _elastic_ for the purposes of limited parallelism -- the sum of
+ * views is not restricted by the capacity of `Dispatchers.IO`.
+ * It means that it is safe to replace `newFixedThreadPoolContext(nThreads)` with
+ * `Dispatchers.IO.limitedParallelism(nThreads)` w.r.t. available number of threads.
+ * See `Dispatchers.IO` documentation for more details.
+ *
+ * ### Restrictions and implementation details
+ *
+ * The default implementation of `limitedParallelism` does not support direct dispatchers,
+ * such as executing the given runnable in place during [dispatch] calls.
+ * Any dispatcher that may return `false` from [isDispatchNeeded] is considered direct.
+ * For direct dispatchers, it is recommended to override this method
+ * and provide a domain-specific implementation or to throw an [UnsupportedOperationException].
+ *
+ * Implementations of this method are allowed to return `this` if the current dispatcher already satisfies the parallelism requirement.
+ * For example, `Dispatchers.Main.limitedParallelism(1)` returns `Dispatchers.Main`, because the main dispatcher is already single-threaded.
+ *
+ * @param name optional name for the resulting dispatcher string representation if a new dispatcher was created.
+ *        Implementations are free to ignore this parameter.
+ * @throws IllegalArgumentException if the given [parallelism] is non-positive
+ * @throws UnsupportedOperationException if the current dispatcher does not support limited parallelism views
+ */
 - (BbnativesharedKotlinx_coroutines_coreCoroutineDispatcher *)limitedParallelismParallelism:(int32_t)parallelism name:(NSString * _Nullable)name __attribute__((swift_name("limitedParallelism(parallelism:name:)")));
+
+/**
+ * @suppress **Error**: Operator '+' on two CoroutineDispatcher objects is meaningless.
+ * CoroutineDispatcher is a coroutine context element and `+` is a set-sum operator for coroutine contexts.
+ * The dispatcher to the right of `+` just replaces the dispatcher to the left.
+ */
 - (BbnativesharedKotlinx_coroutines_coreCoroutineDispatcher *)plusOther:(BbnativesharedKotlinx_coroutines_coreCoroutineDispatcher *)other __attribute__((swift_name("plus(other:)"))) __attribute__((unavailable("Operator '+' on two CoroutineDispatcher objects is meaningless. CoroutineDispatcher is a coroutine context element and `+` is a set-sum operator for coroutine contexts. The dispatcher to the right of `+` just replaces the dispatcher to the left.")));
 - (void)releaseInterceptedContinuationContinuation:(id<BbnativesharedKotlinContinuation>)continuation __attribute__((swift_name("releaseInterceptedContinuation(continuation:)")));
+
+/** @suppress for nicer debugging */
 - (NSString *)description __attribute__((swift_name("description()")));
 @end
 
@@ -4930,28 +5742,236 @@ __attribute__((swift_name("KotlinInstant")))
 @property (readonly) int32_t nanosecondsOfSecond __attribute__((swift_name("nanosecondsOfSecond")));
 @end
 
+
+/**
+ * Represents an instance of a serialization format
+ * that can interact with [KSerializer] and is a supertype of all entry points for a serialization.
+ * It does not impose any restrictions on a serialized form or underlying storage, neither it exposes them.
+ *
+ * Concrete data types and API for user-interaction are responsibility of a concrete subclass or subinterface,
+ * for example [StringFormat], [BinaryFormat] or `Json`.
+ *
+ * Typically, formats have their specific [Encoder] and [Decoder] implementations
+ * as private classes and do not expose them.
+ *
+ * ### Exception types for `SerialFormat` implementation
+ *
+ * Methods responsible for format-specific encoding and decoding are allowed to throw
+ * any subtype of [IllegalArgumentException] in order to indicate serialization
+ * and deserialization errors. It is recommended to throw subtypes of [SerializationException]
+ * for encoder and decoder specific errors and [IllegalArgumentException] for input
+ * and output validation-specific errors.
+ *
+ * For formats
+ *
+ * ### Not stable for inheritance
+ *
+ * `SerialFormat` interface is not stable for inheritance in 3rd party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ *
+ * It is safe to operate with instances of `SerialFormat` and call its methods.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreSerialFormat")))
 @protocol BbnativesharedKotlinx_serialization_coreSerialFormat
 @required
+
+/**
+ * Contains all serializers registered by format user for [Contextual] and [Polymorphic] serialization.
+ *
+ * The same module should be exposed in the format's [Encoder] and [Decoder].
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
 @end
 
+
+/**
+ * [SerialFormat] that allows conversions to and from [String] via [encodeToString] and [decodeFromString] methods.
+ *
+ * ### Not stable for inheritance
+ *
+ * `StringFormat` interface is not stable for inheritance in 3rd party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ *
+ * It is safe to operate with instances of `StringFormat` and call its methods.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreStringFormat")))
 @protocol BbnativesharedKotlinx_serialization_coreStringFormat <BbnativesharedKotlinx_serialization_coreSerialFormat>
 @required
+
+/**
+ * Decodes and deserializes the given [string] to the value of type [T] using the given [deserializer].
+ *
+ * @throws SerializationException in case of any decoding-specific error
+ * @throws IllegalArgumentException if the decoded input is not a valid instance of [T]
+ */
 - (id _Nullable)decodeFromStringDeserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer string:(NSString *)string __attribute__((swift_name("decodeFromString(deserializer:string:)")));
+
+/**
+ * Serializes and encodes the given [value] to string using the given [serializer].
+ *
+ * @throws SerializationException in case of any encoding-specific error
+ * @throws IllegalArgumentException if the encoded input does not comply format's specification
+ */
 - (NSString *)encodeToStringSerializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeToString(serializer:value:)")));
 @end
 
+
+/**
+ * The main entry point to work with JSON serialization.
+ * It is typically used by constructing an application-specific instance, with configured JSON-specific behaviour
+ * and, if necessary, registered in [SerializersModule] custom serializers.
+ * `Json` instance can be configured in its `Json {}` factory function using [JsonBuilder].
+ * For demonstration purposes or trivial usages, Json [companion][Json.Default] can be used instead.
+ *
+ * Then constructed instance can be used either as regular [SerialFormat] or [StringFormat]
+ * or for converting objects to [JsonElement] back and forth.
+ *
+ * This is the only serial format which has the first-class [JsonElement] support.
+ * Any serializable class can be serialized to or from [JsonElement] with [Json.decodeFromJsonElement] and [Json.encodeToJsonElement] respectively or
+ * serialize properties of [JsonElement] type.
+ *
+ * Example of usage:
+ * ```
+ * @Serializable
+ * data class Data(val id: Int, val data: String, val extensions: JsonElement)
+ *
+ * val json = Json { ignoreUnknownKeys = true }
+ * val instance = Data(42, "some data", buildJsonObject { put("key", "value") })
+ *
+ * // Plain Json usage: returns '{"id": 42, "some data", "extensions": {"key": "value" } }'
+ * val jsonString: String = json.encodeToString(instance)
+ *
+ * // JsonElement serialization, specific for JSON format
+ * val jsonElement: JsonElement = json.encodeToJsonElement(instance)
+ *
+ * // Deserialize from string
+ * val deserialized: Data = json.decodeFromString<Data>(jsonString)
+ *
+ * // Deserialize from json element, JSON-specific
+ * val deserializedFromElement: Data = json.decodeFromJsonElement<Data>(jsonElement)
+ *
+ *  // Deserialize from string to JSON tree, JSON-specific
+ * val deserializedElement: JsonElement = json.parseToJsonElement(jsonString)
+ *
+ * // Deserialize a stream of a single item from an input stream
+ * val sequence = Json.decodeToSequence<Data>(ByteArrayInputStream(jsonString.encodeToByteArray()))
+ * for (item in sequence) {
+ *     println(item) // Prints deserialized Data value
+ * }
+ * ```
+ *
+ * Json instance also exposes its [configuration] that can be used in custom serializers
+ * that rely on [JsonDecoder] and [JsonEncoder] for customizable behaviour.
+ *
+ * Json format configuration can be refined using the corresponding constructor:
+ * ```
+ * val defaultJson = Json {
+ *     encodeDefaults = true
+ *     ignoreUnknownKeys = true
+ * }
+ * // Will inherit the properties of defaultJson
+ * val debugEndpointJson = Json(defaultJson) {
+ *     // ignoreUnknownKeys and encodeDefaults are set to true
+ *     prettyPrint = true
+ * }
+ * ```
+ */
 __attribute__((swift_name("Kotlinx_serialization_jsonJson")))
 @interface BbnativesharedKotlinx_serialization_jsonJson : BbnativesharedBase <BbnativesharedKotlinx_serialization_coreStringFormat>
 @property (class, readonly, getter=companion) BbnativesharedKotlinx_serialization_jsonJsonDefault *companion __attribute__((swift_name("companion")));
+
+/**
+ * Deserializes the given [element] into a value of type [T] using the given [deserializer].
+ *
+ * @throws [SerializationException] if the given JSON element is not a valid JSON input for the type [T]
+ * @throws [IllegalArgumentException] if the decoded input cannot be represented as a valid instance of type [T]
+ */
 - (id _Nullable)decodeFromJsonElementDeserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer element:(BbnativesharedKotlinx_serialization_jsonJsonElement *)element __attribute__((swift_name("decodeFromJsonElement(deserializer:element:)")));
+
+/**
+ * Decodes and deserializes the given JSON [string] to the value of type [T] using deserializer
+ * retrieved from the reified type parameter.
+ * Example:
+ * ```
+ * @Serializable
+ * data class Project(val name: String, val language: String)
+ * //  Project(name=kotlinx.serialization, language=Kotlin)
+ * println(Json.decodeFromString<Project>("""{"name":"kotlinx.serialization","language":"Kotlin"}"""))
+ * ```
+ *
+ * @throws SerializationException in case of any decoding-specific error
+ * @throws IllegalArgumentException if the decoded input is not a valid instance of [T]
+ */
 - (id _Nullable)decodeFromStringString:(NSString *)string __attribute__((swift_name("decodeFromString(string:)")));
+
+/**
+ * Deserializes the given JSON [string] into a value of type [T] using the given [deserializer].
+ * Example:
+ * ```
+ * @Serializable
+ * data class Project(val name: String, val language: String)
+ * //  Project(name=kotlinx.serialization, language=Kotlin)
+ * println(Json.decodeFromString(Project.serializer(), """{"name":"kotlinx.serialization","language":"Kotlin"}"""))
+ * ```
+ *
+ * @throws [SerializationException] if the given JSON string is not a valid JSON input for the type [T]
+ * @throws [IllegalArgumentException] if the decoded input cannot be represented as a valid instance of type [T]
+ */
 - (id _Nullable)decodeFromStringDeserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer string:(NSString *)string __attribute__((swift_name("decodeFromString(deserializer:string:)")));
+
+/**
+ * Serializes the given [value] into an equivalent [JsonElement] using the given [serializer]
+ *
+ * @throws [SerializationException] if the given value cannot be serialized to JSON
+ */
 - (BbnativesharedKotlinx_serialization_jsonJsonElement *)encodeToJsonElementSerializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeToJsonElement(serializer:value:)")));
+
+/**
+ * Serializes the [value] of type [T] into an equivalent JSON using serializer
+ * retrieved from the reified type parameter.
+ *
+ * Example of usage:
+ * ```
+ * @Serializable
+ * class Project(val name: String, val language: String)
+ *
+ * val data = Project("kotlinx.serialization", "Kotlin")
+ *
+ * // Prints {"name":"kotlinx.serialization","language":"Kotlin"}
+ * println(Json.encodeToString(data))
+ * ```
+ *
+ * @throws [SerializationException] if the given value cannot be serialized to JSON.
+ */
 - (NSString *)encodeToStringValue:(id _Nullable)value __attribute__((swift_name("encodeToString(value:)")));
+
+/**
+ * Serializes the [value] into an equivalent JSON using the given [serializer].
+ * This method is recommended to be used with an explicit serializer (e.g. the custom or third-party one),
+ * otherwise the `encodeToString(value: T)` version might be preferred as the most concise one.
+ *
+ * Example of usage:
+ * ```
+ * @Serializable
+ * class Project(val name: String, val language: String)
+ *
+ * val data = Project("kotlinx.serialization", "Kotlin")
+ *
+ * // Prints {"name":"kotlinx.serialization","language":"Kotlin"}
+ * println(Json.encodeToString(Project.serializer(), data))
+ * // The same as Json.encodeToString<T>(value: T) overload
+ * println(Json.encodeToString(data))
+ * ```
+ *
+ * @throws [SerializationException] if the given value cannot be serialized to JSON.
+ */
 - (NSString *)encodeToStringSerializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeToString(serializer:value:)")));
+
+/**
+ * Deserializes the given JSON [string] into a corresponding [JsonElement] representation.
+ *
+ * @throws [SerializationException] if the given string is not a valid JSON
+ */
 - (BbnativesharedKotlinx_serialization_jsonJsonElement *)parseToJsonElementString:(NSString *)string __attribute__((swift_name("parseToJsonElement(string:)")));
 @property (readonly) BbnativesharedKotlinx_serialization_jsonJsonConfiguration *configuration __attribute__((swift_name("configuration")));
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
@@ -5002,62 +6022,646 @@ __attribute__((swift_name("KotlinTimeSource")))
 - (id<BbnativesharedKotlinTimeMark>)markNow __attribute__((swift_name("markNow()")));
 @end
 
+
+/**
+ * An asynchronous data stream that sequentially emits values and completes normally or with an exception.
+ *
+ * _Intermediate operators_ on the flow such as [map], [filter], [take], [zip], etc are functions that are
+ * applied to the _upstream_ flow or flows and return a _downstream_ flow where further operators can be applied to.
+ * Intermediate operations do not execute any code in the flow and are not suspending functions themselves.
+ * They only set up a chain of operations for future execution and quickly return.
+ * This is known as a _cold flow_ property.
+ *
+ * _Terminal operators_ on the flow are either suspending functions such as [collect], [single], [reduce], [toList], etc.
+ * or [launchIn] operator that starts collection of the flow in the given scope.
+ * They are applied to the upstream flow and trigger execution of all operations.
+ * Execution of the flow is also called _collecting the flow_  and is always performed in a suspending manner
+ * without actual blocking. Terminal operators complete normally or exceptionally depending on successful or failed
+ * execution of all the flow operations in the upstream. The most basic terminal operator is [collect], for example:
+ *
+ * ```
+ * try {
+ *     flow.collect { value ->
+ *         println("Received $value")
+ *     }
+ * } catch (e: Exception) {
+ *     println("The flow has thrown an exception: $e")
+ * }
+ * ```
+ *
+ * By default, flows are _sequential_ and all flow operations are executed sequentially in the same coroutine,
+ * with an exception for a few operations specifically designed to introduce concurrency into flow
+ * execution such as [buffer] and [flatMapMerge]. See their documentation for details.
+ *
+ * The `Flow` interface does not carry information whether a flow is a _cold_ stream that can be collected repeatedly and
+ * triggers execution of the same code every time it is collected, or if it is a _hot_ stream that emits different
+ * values from the same running source on each collection. Usually flows represent _cold_ streams, but
+ * there is a [SharedFlow] subtype that represents _hot_ streams. In addition to that, any flow can be turned
+ * into a _hot_ one by the [stateIn] and [shareIn] operators, or by converting the flow into a hot channel
+ * via the [produceIn] operator.
+ *
+ * ### Flow builders
+ *
+ * There are the following basic ways to create a flow:
+ *
+ * - [flowOf(...)][flowOf] functions to create a flow from a fixed set of values.
+ * - [asFlow()][asFlow] extension functions on various types to convert them into flows.
+ * - [flow { ... }][flow] builder function to construct arbitrary flows from
+ *   sequential calls to [emit][FlowCollector.emit] function.
+ * - [channelFlow { ... }][channelFlow] builder function to construct arbitrary flows from
+ *   potentially concurrent calls to the [send][kotlinx.coroutines.channels.SendChannel.send] function.
+ * - [MutableStateFlow] and [MutableSharedFlow] define the corresponding constructor functions to create
+ *   a _hot_ flow that can be directly updated.
+ *
+ * ### Flow constraints
+ *
+ * All implementations of the `Flow` interface must adhere to two key properties described in detail below:
+ *
+ * - Context preservation.
+ * - Exception transparency.
+ *
+ * These properties ensure the ability to perform local reasoning about the code with flows and modularize the code
+ * in such a way that upstream flow emitters can be developed separately from downstream flow collectors.
+ * A user of a flow does not need to be aware of implementation details of the upstream flows it uses.
+ *
+ * ### Context preservation
+ *
+ * The flow has a context preservation property: it encapsulates its own execution context and never propagates or leaks
+ * it downstream, thus making reasoning about the execution context of particular transformations or terminal
+ * operations trivial.
+ *
+ * There is only one way to change the context of a flow: the [flowOn][Flow.flowOn] operator
+ * that changes the upstream context ("everything above the `flowOn` operator").
+ * For additional information refer to its documentation.
+ *
+ * This reasoning can be demonstrated in practice:
+ *
+ * ```
+ * val flowA = flowOf(1, 2, 3)
+ *     .map { it + 1 } // Will be executed in ctxA
+ *     .flowOn(ctxA) // Changes the upstream context: flowOf and map
+ *
+ * // Now we have a context-preserving flow: it is executed somewhere but this information is encapsulated in the flow itself
+ *
+ * val filtered = flowA // ctxA is encapsulated in flowA
+ *    .filter { it == 3 } // Pure operator without a context yet
+ *
+ * withContext(Dispatchers.Main) {
+ *     // All non-encapsulated operators will be executed in Main: filter and single
+ *     val result = filtered.single()
+ *     myUi.text = result
+ * }
+ * ```
+ *
+ * From the implementation point of view, it means that all flow implementations should
+ * only emit from the same coroutine context.
+ * This constraint is efficiently enforced by the default [flow] builder.
+ * The [flow] builder should be used if the flow implementation does not start any coroutines.
+ * Its implementation prevents most of the development mistakes:
+ *
+ * ```
+ * val myFlow = flow {
+ *     // GlobalScope.launch { // is prohibited
+ *     // launch(Dispatchers.IO) { // is prohibited
+ *     // withContext(CoroutineName("myFlow")) { // is prohibited
+ *     emit(1) // OK
+ *     coroutineScope {
+ *         emit(2) // OK -- still the same coroutine
+ *     }
+ * }
+ * ```
+ *
+ * Use [channelFlow] if the collection and emission of a flow are to be separated into multiple coroutines.
+ * It encapsulates all the context preservation work and allows you to focus on your
+ * domain-specific problem, rather than invariant implementation details.
+ * It is possible to use any combination of coroutine builders from within [channelFlow].
+ *
+ * If you are looking for performance and are sure that no concurrent emits and context jumps will happen,
+ * the [flow] builder can be used alongside a [coroutineScope] or [supervisorScope] instead:
+ * - Scoped primitive should be used to provide a [CoroutineScope].
+ * - Changing the context of emission is prohibited, no matter whether it is `withContext(ctx)` or
+ *   a builder argument (e.g. `launch(ctx)`).
+ * - Collecting another flow from a separate context is allowed, but it has the same effect as
+ *   applying the [flowOn] operator to that flow, which is more efficient.
+ *
+ * ### Exception transparency
+ *
+ * When `emit` or `emitAll` throws, the Flow implementations must immediately stop emitting new values and finish with an exception.
+ * For diagnostics or application-specific purposes, the exception may be different from the one thrown by the emit operation,
+ * suppressing the original exception as discussed below.
+ * If there is a need to emit values after the downstream failed, please use the [catch][Flow.catch] operator.
+ *
+ * The [catch][Flow.catch] operator only catches upstream exceptions, but passes
+ * all downstream exceptions. Similarly, terminal operators like [collect][Flow.collect]
+ * throw any unhandled exceptions that occur in their code or in upstream flows, for example:
+ *
+ * ```
+ * flow { emitData() }
+ *     .map { computeOne(it) }
+ *     .catch { ... } // catches exceptions in emitData and computeOne
+ *     .map { computeTwo(it) }
+ *     .collect { process(it) } // throws exceptions from process and computeTwo
+ * ```
+ * The same reasoning can be applied to the [onCompletion] operator that is a declarative replacement for the `finally` block.
+ *
+ * All exception-handling Flow operators follow the principle of exception suppression:
+ *
+ * If the upstream flow throws an exception during its completion when the downstream exception has been thrown,
+ * the downstream exception becomes superseded and suppressed by the upstream exception, being a semantic
+ * equivalent of throwing from `finally` block. However, this doesn't affect the operation of the exception-handling operators,
+ * which consider the downstream exception to be the root cause and behave as if the upstream didn't throw anything.
+ *
+ * Failure to adhere to the exception transparency requirement can lead to strange behaviors which make
+ * it hard to reason about the code because an exception in the `collect { ... }` could be somehow "caught"
+ * by an upstream flow, limiting the ability of local reasoning about the code.
+ *
+ * Flow machinery enforces exception transparency at runtime and throws [IllegalStateException] on any attempt to emit a value,
+ * if an exception has been thrown on previous attempt.
+ *
+ * ### Reactive streams
+ *
+ * Flow is [Reactive Streams](http://www.reactive-streams.org/) compliant, you can safely interop it with
+ * reactive streams using `Flow.asPublisher` and `Publisher.asFlow` from `kotlinx-coroutines-reactive` module.
+ *
+ * ### Not stable for inheritance
+ *
+ * **The `Flow` interface is not stable for inheritance in 3rd party libraries**, as new methods
+ * might be added to this interface in the future, but is stable for use.
+ *
+ * Use the `flow { ... }` builder function to create an implementation, or extend [AbstractFlow].
+ * These implementations ensure that the context preservation property is not violated, and prevent most
+ * of the developer mistakes related to concurrency, inconsistent flow dispatchers, and cancellation.
+ */
 __attribute__((swift_name("Kotlinx_coroutines_coreFlow")))
 @protocol BbnativesharedKotlinx_coroutines_coreFlow
 @required
 
 /**
+ * Accepts the given [collector] and [emits][FlowCollector.emit] values into it.
+ *
+ * This method can be used along with SAM-conversion of [FlowCollector]:
+ * ```
+ * myFlow.collect { value -> println("Collected $value") }
+ * ```
+ *
+ * ### Method inheritance
+ *
+ * To ensure the context preservation property, it is not recommended implementing this method directly.
+ * Instead, [AbstractFlow] can be used as the base type to properly ensure flow's properties.
+ *
+ * All default flow implementations ensure context preservation and exception transparency properties on a best-effort basis
+ * and throw [IllegalStateException] if a violation was detected.
+ *
  * @note This method converts instances of CancellationException to errors.
  * Other uncaught Kotlin exceptions are fatal.
 */
 - (void)collectCollector:(id<BbnativesharedKotlinx_coroutines_coreFlowCollector>)collector completionHandler:(void (^)(NSError * _Nullable))completionHandler __attribute__((swift_name("collect(collector:completionHandler:)")));
 @end
 
+
+/**
+ * A _hot_ [Flow] that shares emitted values among all its collectors in a broadcast fashion, so that all collectors
+ * get all emitted values. A shared flow is called _hot_ because its active instance exists independently of the
+ * presence of collectors. This is opposed to a regular [Flow], such as defined by the [`flow { ... }`][flow] function,
+ * which is _cold_ and is started separately for each collector.
+ *
+ * **Shared flow never completes**. A call to [Flow.collect] on a shared flow never completes normally, and
+ * neither does a coroutine started by the [Flow.launchIn] function. An active collector of a shared flow is called a _subscriber_.
+ *
+ * A subscriber of a shared flow can be cancelled. This usually happens when the scope in which the coroutine is running
+ * is cancelled. A subscriber to a shared flow is always [cancellable][Flow.cancellable], and checks for
+ * cancellation before each emission. Note that most terminal operators like [Flow.toList] would also not complete,
+ * when applied to a shared flow, but flow-truncating operators like [Flow.take] and [Flow.takeWhile] can be used on a
+ * shared flow to turn it into a completing one.
+ *
+ * A [mutable shared flow][MutableSharedFlow] is created using the [MutableSharedFlow(...)] constructor function.
+ * Its state can be updated by [emitting][MutableSharedFlow.emit] values to it and performing other operations.
+ * See the [MutableSharedFlow] documentation for details.
+ *
+ * [SharedFlow] is useful for broadcasting events that happen inside an application to subscribers that can come and go.
+ * For example, the following class encapsulates an event bus that distributes events to all subscribers
+ * in a _rendezvous_ manner, suspending until all subscribers receive emitted event:
+ *
+ * ```
+ * class EventBus {
+ *     private val _events = MutableSharedFlow<Event>() // private mutable shared flow
+ *     val events = _events.asSharedFlow() // publicly exposed as read-only shared flow
+ *
+ *     suspend fun produceEvent(event: Event) {
+ *         _events.emit(event) // suspends until all subscribers receive it
+ *     }
+ * }
+ * ```
+ *
+ * As an alternative to the above usage with the `MutableSharedFlow(...)` constructor function,
+ * any _cold_ [Flow] can be converted to a shared flow using the [shareIn] operator.
+ *
+ * There is a specialized implementation of shared flow for the case where the most recent state value needs
+ * to be shared. See [StateFlow] for details.
+ *
+ * ### Replay cache and buffer
+ *
+ * A shared flow keeps a specific number of the most recent values in its _replay cache_. Every new subscriber first
+ * gets the values from the replay cache and then gets new emitted values. The maximum size of the replay cache is
+ * specified when the shared flow is created by the `replay` parameter. A snapshot of the current replay cache
+ * is available via the [replayCache] property and it can be reset with the [MutableSharedFlow.resetReplayCache] function.
+ *
+ * A replay cache also provides buffer for emissions to the shared flow, allowing slow subscribers to
+ * get values from the buffer without suspending emitters. The buffer space determines how much slow subscribers
+ * can lag from the fast ones. When creating a shared flow, additional buffer capacity beyond replay can be reserved
+ * using the `extraBufferCapacity` parameter.
+ *
+ * A shared flow with a buffer can be configured to avoid suspension of emitters on buffer overflow using
+ * the `onBufferOverflow` parameter, which is equal to one of the entries of the [BufferOverflow] enum. When a strategy other
+ * than [SUSPENDED][BufferOverflow.SUSPEND] is configured, emissions to the shared flow never suspend.
+ *
+ * **Buffer overflow condition can happen only when there is at least one subscriber that is not ready to accept
+ * the new value.**  In the absence of subscribers only the most recent `replay` values are stored and the buffer
+ * overflow behavior is never triggered and has no effect. In particular, in the absence of subscribers emitter never
+ * suspends despite [BufferOverflow.SUSPEND] option and [BufferOverflow.DROP_LATEST] option does not have effect either.
+ * Essentially, the behavior in the absence of subscribers is always similar to [BufferOverflow.DROP_OLDEST],
+ * but the buffer is just of `replay` size (without any `extraBufferCapacity`).
+ *
+ * ### Unbuffered shared flow
+ *
+ * A default implementation of a shared flow that is created with `MutableSharedFlow()` constructor function
+ * without parameters has no replay cache nor additional buffer.
+ * [emit][MutableSharedFlow.emit] call to such a shared flow suspends until all subscribers receive the emitted value
+ * and returns immediately if there are no subscribers.
+ * Thus, [tryEmit][MutableSharedFlow.tryEmit] call succeeds and returns `true` only if
+ * there are no subscribers (in which case the emitted value is immediately lost).
+ *
+ * ### SharedFlow vs BroadcastChannel
+ *
+ * Conceptually shared flow is similar to [BroadcastChannel][BroadcastChannel]
+ * and is designed to completely replace it.
+ * It has the following important differences:
+ *
+ * - `SharedFlow` is simpler, because it does not have to implement all the [Channel] APIs, which allows
+ *   for faster and simpler implementation.
+ * - `SharedFlow` supports configurable replay and buffer overflow strategy.
+ * - `SharedFlow` has a clear separation into a read-only `SharedFlow` interface and a [MutableSharedFlow].
+ * - `SharedFlow` cannot be closed like `BroadcastChannel` and can never represent a failure.
+ *   All errors and completion signals should be explicitly _materialized_ if needed.
+ *
+ * To migrate [BroadcastChannel] usage to [SharedFlow], start by replacing usages of the `BroadcastChannel(capacity)`
+ * constructor with `MutableSharedFlow(0, extraBufferCapacity=capacity)` (broadcast channel does not replay
+ * values to new subscribers). Replace [send][BroadcastChannel.send] and [trySend][BroadcastChannel.trySend] calls
+ * with [emit][MutableStateFlow.emit] and [tryEmit][MutableStateFlow.tryEmit], and convert subscribers' code to flow operators.
+ *
+ * ### Concurrency
+ *
+ * All methods of shared flow are **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ *
+ * ### Operator fusion
+ *
+ * Application of [flowOn][Flow.flowOn], [buffer] with [RENDEZVOUS][Channel.RENDEZVOUS] capacity,
+ * or [cancellable] operators to a shared flow has no effect.
+ *
+ * ### Implementation notes
+ *
+ * Shared flow implementation uses a lock to ensure thread-safety, but suspending collector and emitter coroutines are
+ * resumed outside of this lock to avoid deadlocks when using unconfined coroutines. Adding new subscribers
+ * has `O(1)` amortized cost, but emitting has `O(N)` cost, where `N` is the number of subscribers.
+ *
+ * ### Not stable for inheritance
+ *
+ * **The `SharedFlow` interface is not stable for inheritance in 3rd party libraries**, as new methods
+ * might be added to this interface in the future, but is stable for use.
+ * Use the `MutableSharedFlow(replay, ...)` constructor function to create an implementation.
+ *
+ * @note annotations
+ *   kotlin.SubclassOptInRequired(markerClass=[NormalClass(value=kotlinx/coroutines/ExperimentalForInheritanceCoroutinesApi)])
+*/
 __attribute__((swift_name("Kotlinx_coroutines_coreSharedFlow")))
 @protocol BbnativesharedKotlinx_coroutines_coreSharedFlow <BbnativesharedKotlinx_coroutines_coreFlow>
 @required
+
+/**
+ * A snapshot of the replay cache.
+ */
 @property (readonly) NSArray<id> *replayCache __attribute__((swift_name("replayCache")));
 @end
 
+
+/**
+ * A [SharedFlow] that represents a read-only state with a single updatable data [value] that emits updates
+ * to the value to its collectors. A state flow is a _hot_ flow because its active instance exists independently
+ * of the presence of collectors. Its current value can be retrieved via the [value] property.
+ *
+ * **State flow never completes**. A call to [Flow.collect] on a state flow never completes normally, and
+ * neither does a coroutine started by the [Flow.launchIn] function. An active collector of a state flow is called a _subscriber_.
+ *
+ * A [mutable state flow][MutableStateFlow] is created using `MutableStateFlow(value)` constructor function with
+ * the initial value. The value of mutable state flow can be updated by setting its [value] property.
+ * Updates to the [value] are always [conflated][Flow.conflate]. So a slow collector skips fast updates,
+ * but always collects the most recently emitted value.
+ *
+ * [StateFlow] is useful as a data-model class to represent any kind of state.
+ * Derived values can be defined using various operators on the flows, with [combine] operator being especially
+ * useful to combine values from multiple state flows using arbitrary functions.
+ *
+ * For example, the following class encapsulates an integer state and increments its value on each call to `inc`:
+ *
+ * ```
+ * class CounterModel {
+ *     private val _counter = MutableStateFlow(0) // private mutable state flow
+ *     val counter = _counter.asStateFlow() // publicly exposed as read-only state flow
+ *
+ *     fun inc() {
+ *         _counter.update { count -> count + 1 } // atomic, safe for concurrent use
+ *     }
+ * }
+ * ```
+ *
+ * Having two instances of the above `CounterModel` class one can define the sum of their counters like this:
+ *
+ * ```
+ * val aModel = CounterModel()
+ * val bModel = CounterModel()
+ * val sumFlow: Flow<Int> = aModel.counter.combine(bModel.counter) { a, b -> a + b }
+ * ```
+ *
+ * As an alternative to the above usage with the `MutableStateFlow(...)` constructor function,
+ * any _cold_ [Flow] can be converted to a state flow using the [stateIn] operator.
+ *
+ * ### Strong equality-based conflation
+ *
+ * Values in state flow are conflated using [Any.equals] comparison in a similar way to
+ * [distinctUntilChanged] operator. It is used to conflate incoming updates
+ * to [value][MutableStateFlow.value] in [MutableStateFlow] and to suppress emission of the values to collectors
+ * when new value is equal to the previously emitted one. State flow behavior with classes that violate
+ * the contract for [Any.equals] is unspecified.
+ *
+ * ### State flow is a shared flow
+ *
+ * State flow is a special-purpose, high-performance, and efficient implementation of [SharedFlow] for the narrow,
+ * but widely used case of sharing a state. See the [SharedFlow] documentation for the basic rules,
+ * constraints, and operators that are applicable to all shared flows.
+ *
+ * State flow always has an initial value, replays one most recent value to new subscribers, does not buffer any
+ * more values, but keeps the last emitted one, and does not support [resetReplayCache][MutableSharedFlow.resetReplayCache].
+ * A state flow behaves identically to a shared flow when it is created
+ * with the following parameters and the [distinctUntilChanged] operator is applied to it:
+ *
+ * ```
+ * // MutableStateFlow(initialValue) is a shared flow with the following parameters:
+ * val shared = MutableSharedFlow(
+ *     replay = 1,
+ *     onBufferOverflow = BufferOverflow.DROP_OLDEST
+ * )
+ * shared.tryEmit(initialValue) // emit the initial value
+ * val state = shared.distinctUntilChanged() // get StateFlow-like behavior
+ * ```
+ *
+ * Use [SharedFlow] when you need a [StateFlow] with tweaks in its behavior such as extra buffering, replaying more
+ * values, or omitting the initial value.
+ *
+ * ### StateFlow vs ConflatedBroadcastChannel
+ *
+ * Conceptually, state flow is similar to [ConflatedBroadcastChannel]
+ * and is designed to completely replace it.
+ * It has the following important differences:
+ *
+ * - `StateFlow` is simpler, because it does not have to implement all the [Channel] APIs, which allows
+ *   for faster, garbage-free implementation, unlike `ConflatedBroadcastChannel` implementation that
+ *   allocates objects on each emitted value.
+ * - `StateFlow` always has a value which can be safely read at any time via [value] property.
+ *   Unlike `ConflatedBroadcastChannel`, there is no way to create a state flow without a value.
+ * - `StateFlow` has a clear separation into a read-only `StateFlow` interface and a [MutableStateFlow].
+ * - `StateFlow` conflation is based on equality like [distinctUntilChanged] operator,
+ *   unlike conflation in `ConflatedBroadcastChannel` that is based on reference identity.
+ * - `StateFlow` cannot be closed like `ConflatedBroadcastChannel` and can never represent a failure.
+ *   All errors and completion signals should be explicitly _materialized_ if needed.
+ *
+ * `StateFlow` is designed to better cover typical use-cases of keeping track of state changes in time, taking
+ * more pragmatic design choices for the sake of convenience.
+ *
+ * To migrate [ConflatedBroadcastChannel] usage to [StateFlow], start by replacing usages of the `ConflatedBroadcastChannel()`
+ * constructor with `MutableStateFlow(initialValue)`, using `null` as an initial value if you don't have one.
+ * Replace [send][ConflatedBroadcastChannel.send] and [trySend][ConflatedBroadcastChannel.trySend] calls
+ * with updates to the state flow's [MutableStateFlow.value], and convert subscribers' code to flow operators.
+ * You can use the [filterNotNull] operator to mimic behavior of a `ConflatedBroadcastChannel` without initial value.
+ *
+ * ### Concurrency
+ *
+ * All methods of state flow are **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ *
+ * ### Operator fusion
+ *
+ * Application of [flowOn][Flow.flowOn], [conflate][Flow.conflate],
+ * [buffer] with [CONFLATED][Channel.CONFLATED] or [RENDEZVOUS][Channel.RENDEZVOUS] capacity,
+ * [distinctUntilChanged][Flow.distinctUntilChanged], or [cancellable] operators to a state flow has no effect.
+ *
+ * ### Implementation notes
+ *
+ * State flow implementation is optimized for memory consumption and allocation-freedom. It uses a lock to ensure
+ * thread-safety, but suspending collector coroutines are resumed outside of this lock to avoid dead-locks when
+ * using unconfined coroutines. Adding new subscribers has `O(1)` amortized cost, but updating a [value] has `O(N)`
+ * cost, where `N` is the number of active subscribers.
+ *
+ * ### Not stable for inheritance
+ *
+ * **`The StateFlow` interface is not stable for inheritance in 3rd party libraries**, as new methods
+ * might be added to this interface in the future, but is stable for use.
+ * Use the `MutableStateFlow(value)` constructor function to create an implementation.
+ *
+ * @note annotations
+ *   kotlin.SubclassOptInRequired(markerClass=[NormalClass(value=kotlinx/coroutines/ExperimentalForInheritanceCoroutinesApi)])
+*/
 __attribute__((swift_name("Kotlinx_coroutines_coreStateFlow")))
 @protocol BbnativesharedKotlinx_coroutines_coreStateFlow <BbnativesharedKotlinx_coroutines_coreSharedFlow>
 @required
+
+/**
+ * The current value of this state flow.
+ */
 @property (readonly) id _Nullable value __attribute__((swift_name("value")));
 @end
 
+
+/**
+ * [FlowCollector] is used as an intermediate or a terminal collector of the flow and represents
+ * an entity that accepts values emitted by the [Flow].
+ *
+ * This interface should usually not be implemented directly, but rather used as a receiver in a [flow] builder when implementing a custom operator,
+ * or with SAM-conversion.
+ * Implementations of this interface are not thread-safe.
+ *
+ * Example of usage:
+ *
+ * ```
+ * val flow = getMyEvents()
+ * try {
+ *     flow.collect { value ->
+ *         println("Received $value")
+ *     }
+ *     println("My events are consumed successfully")
+ * } catch (e: Throwable) {
+ *     println("Exception from the flow: $e")
+ * }
+ * ```
+ */
 __attribute__((swift_name("Kotlinx_coroutines_coreFlowCollector")))
 @protocol BbnativesharedKotlinx_coroutines_coreFlowCollector
 @required
 
 /**
+ * Collects the value emitted by the upstream.
+ * This method is not thread-safe and should not be invoked concurrently.
+ *
  * @note This method converts instances of CancellationException to errors.
  * Other uncaught Kotlin exceptions are fatal.
 */
 - (void)emitValue:(id _Nullable)value completionHandler:(void (^)(NSError * _Nullable))completionHandler __attribute__((swift_name("emit(value:completionHandler:)")));
 @end
 
+
+/**
+ * A mutable [SharedFlow] that provides functions to [emit] values to the flow.
+ * An instance of `MutableSharedFlow` with the given configuration parameters can be created using `MutableSharedFlow(...)`
+ * constructor function.
+ *
+ * See the [SharedFlow] documentation for details on shared flows.
+ *
+ * `MutableSharedFlow` is a [SharedFlow] that also provides the abilities to [emit] a value,
+ * to [tryEmit] without suspension if possible, to track the [subscriptionCount],
+ * and to [resetReplayCache].
+ *
+ * ### Concurrency
+ *
+ * All methods of shared flow are **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ *
+ * ### Not stable for inheritance
+ *
+ * **The `MutableSharedFlow` interface is not stable for inheritance in 3rd party libraries**, as new methods
+ * might be added to this interface in the future, but is stable for use.
+ * Use the `MutableSharedFlow(...)` constructor function to create an implementation.
+ *
+ * @note annotations
+ *   kotlin.SubclassOptInRequired(markerClass=[NormalClass(value=kotlinx/coroutines/ExperimentalForInheritanceCoroutinesApi)])
+*/
 __attribute__((swift_name("Kotlinx_coroutines_coreMutableSharedFlow")))
 @protocol BbnativesharedKotlinx_coroutines_coreMutableSharedFlow <BbnativesharedKotlinx_coroutines_coreSharedFlow, BbnativesharedKotlinx_coroutines_coreFlowCollector>
 @required
 
 /**
+ * Resets the [replayCache] of this shared flow to an empty state.
+ * New subscribers will be receiving only the values that were emitted after this call,
+ * while old subscribers will still be receiving previously buffered values.
+ * To reset a shared flow to an initial value, emit the value after this call.
+ *
+ * On a [MutableStateFlow], which always contains a single value, this function is not
+ * supported, and throws an [UnsupportedOperationException]. To reset a [MutableStateFlow]
+ * to an initial value, just update its [value][MutableStateFlow.value].
+ *
+ * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ *
+ * **Note: This is an experimental api.** This function may be removed or renamed in the future.
+ *
  * @note annotations
  *   kotlinx.coroutines.ExperimentalCoroutinesApi
 */
 - (void)resetReplayCache __attribute__((swift_name("resetReplayCache()")));
+
+/**
+ * Tries to emit a [value] to this shared flow without suspending. It returns `true` if the value was
+ * emitted successfully (see below). When this function returns `false`, it means that a call to a plain [emit]
+ * function would suspend until there is buffer space available.
+ *
+ * This call can return `false` only when the [BufferOverflow] strategy is
+ * [SUSPEND][BufferOverflow.SUSPEND] **and** there are subscribers collecting this shared flow.
+ *
+ * If there are no subscribers, the buffer is not used.
+ * Instead, the most recently emitted value is simply stored into
+ * the replay cache if one was configured, displacing the older elements there,
+ * or dropped if no replay cache was configured. In any case, `tryEmit` returns `true`.
+ *
+ * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ */
 - (BOOL)tryEmitValue:(id _Nullable)value __attribute__((swift_name("tryEmit(value:)")));
+
+/**
+ * The number of subscribers (active collectors) to this shared flow.
+ *
+ * The integer in the resulting [StateFlow] is not negative and starts with zero for a freshly created
+ * shared flow.
+ *
+ * This state can be used to react to changes in the number of subscriptions to this shared flow.
+ * For example, if you need to call `onActive` when the first subscriber appears and `onInactive`
+ * when the last one disappears, you can set it up like this:
+ *
+ * ```
+ * sharedFlow.subscriptionCount
+ *     .map { count -> count > 0 } // map count into active/inactive flag
+ *     .distinctUntilChanged() // only react to true<->false changes
+ *     .onEach { isActive -> // configure an action
+ *         if (isActive) onActive() else onInactive()
+ *     }
+ *     .launchIn(scope) // launch it
+ * ```
+ *
+ * Usually, [StateFlow] conflates values, but [subscriptionCount] is not conflated.
+ * This is done so that any subscribers that need to be notified when subscribers appear do
+ * reliably observe it. With conflation, if a single subscriber appeared and immediately left, those
+ * collecting [subscriptionCount] could fail to notice it due to `0` immediately conflating the
+ * subscription count.
+ */
 @property (readonly) id<BbnativesharedKotlinx_coroutines_coreStateFlow> subscriptionCount __attribute__((swift_name("subscriptionCount")));
 @end
 
+
+/**
+ * A mutable [StateFlow] that provides a setter for [value].
+ * An instance of `MutableStateFlow` with the given initial `value` can be created using
+ * `MutableStateFlow(value)` constructor function.
+ * See the [StateFlow] documentation for details on state flows.
+ * Note that all emission-related operators, such as [value]'s setter, [emit], and [tryEmit], are conflated using [Any.equals].
+ *
+ * ### Not stable for inheritance
+ *
+ * **The `MutableStateFlow` interface is not stable for inheritance in 3rd party libraries**, as new methods
+ * might be added to this interface in the future, but is stable for use.
+ * Use the `MutableStateFlow()` constructor function to create an implementation.
+ *
+ * @note annotations
+ *   kotlin.SubclassOptInRequired(markerClass=[NormalClass(value=kotlinx/coroutines/ExperimentalForInheritanceCoroutinesApi)])
+*/
 __attribute__((swift_name("Kotlinx_coroutines_coreMutableStateFlow")))
 @protocol BbnativesharedKotlinx_coroutines_coreMutableStateFlow <BbnativesharedKotlinx_coroutines_coreStateFlow, BbnativesharedKotlinx_coroutines_coreMutableSharedFlow>
 @required
 - (void)setValue:(id _Nullable)value __attribute__((swift_name("setValue(_:)")));
+
+/**
+ * Atomically compares the current [value] with [expect] and sets it to [update] if it is equal to [expect].
+ * The result is `true` if the [value] was set to [update] and `false` otherwise.
+ *
+ * This function use a regular comparison using [Any.equals]. If both [expect] and [update] are equal to the
+ * current [value], this function returns `true`, but it does not actually change the reference that is
+ * stored in the [value].
+ *
+ * This method is **thread-safe** and can be safely invoked from concurrent coroutines without
+ * external synchronization.
+ */
 - (BOOL)compareAndSetExpect:(id _Nullable)expect update:(id _Nullable)update __attribute__((swift_name("compareAndSet(expect:update:)")));
 @end
 
 
 /**
+ * Class representing single JSON element.
+ * Can be [JsonPrimitive], [JsonArray] or [JsonObject].
+ *
+ * [JsonElement.toString] properly prints JSON tree as valid JSON, taking into account quoted values and primitives.
+ * Whole hierarchy is serializable, but only when used with [Json] as [JsonElement] is purely JSON-specific structure
+ * which has a meaningful schemaless semantics only for JSON.
+ *
+ * The whole hierarchy is [serializable][Serializable] only by [Json] format.
+ *
  * @note annotations
  *   kotlinx.serialization.Serializable(with=NormalClass(value=kotlinx/serialization/json/JsonElementSerializer))
 */
@@ -5066,50 +6670,234 @@ __attribute__((swift_name("Kotlinx_serialization_jsonJsonElement")))
 @property (class, readonly, getter=companion) BbnativesharedKotlinx_serialization_jsonJsonElementCompanion *companion __attribute__((swift_name("companion")));
 @end
 
+
+/**
+ * Serialization strategy defines the serial form of a type [T], including its structural description,
+ * declared by the [descriptor] and the actual serialization process, defined by the implementation
+ * of the [serialize] method.
+ *
+ * [serialize] method takes an instance of [T] and transforms it into its serial form (a sequence of primitives),
+ * calling the corresponding [Encoder] methods.
+ *
+ * A serial form of the type is a transformation of the concrete instance into a sequence of primitive values
+ * and vice versa. The serial form is not required to completely mimic the structure of the class, for example,
+ * a specific implementation may represent multiple integer values as a single string, omit or add some
+ * values that are present in the type, but not in the instance.
+ *
+ * For a more detailed explanation of the serialization process, please refer to [KSerializer] documentation.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreSerializationStrategy")))
 @protocol BbnativesharedKotlinx_serialization_coreSerializationStrategy
 @required
+
+/**
+ * Serializes the [value] of type [T] using the format that is represented by the given [encoder].
+ * [serialize] method is format-agnostic and operates with a high-level structured [Encoder] API.
+ * Throws [SerializationException] if value cannot be serialized.
+ *
+ * Example of serialize method:
+ * ```
+ * class MyData(int: Int, stringList: List<String>, alwaysZero: Long)
+ *
+ * fun serialize(encoder: Encoder, value: MyData): Unit = encoder.encodeStructure(descriptor) {
+ *     // encodeStructure encodes beginning and end of the structure
+ *     // encode 'int' property as Int
+ *     encodeIntElement(descriptor, index = 0, value.int)
+ *     // encode 'stringList' property as List<String>
+ *     encodeSerializableElement(descriptor, index = 1, serializer<List<String>>, value.stringList)
+ *     // don't encode 'alwaysZero' property because we decided to do so
+ * } // end of the structure
+ * ```
+ *
+ * @throws SerializationException in case of any serialization-specific error
+ * @throws IllegalArgumentException if the supplied input does not comply encoder's specification
+ * @see KSerializer for additional information about general contracts and exception specifics
+ */
 - (void)serializeEncoder:(id<BbnativesharedKotlinx_serialization_coreEncoder>)encoder value:(id _Nullable)value __attribute__((swift_name("serialize(encoder:value:)")));
+
+/**
+ * Describes the structure of the serializable representation of [T], produced
+ * by this serializer.
+ */
 @property (readonly) id<BbnativesharedKotlinx_serialization_coreSerialDescriptor> descriptor __attribute__((swift_name("descriptor")));
 @end
 
+
+/**
+ * Deserialization strategy defines the serial form of a type [T], including its structural description,
+ * declared by the [descriptor] and the actual deserialization process, defined by the implementation
+ * of the [deserialize] method.
+ *
+ * [deserialize] method takes an instance of [Decoder], and, knowing the serial form of the [T],
+ * invokes primitive retrieval methods on the decoder and then transforms the received primitives
+ * to an instance of [T].
+ *
+ * A serial form of the type is a transformation of the concrete instance into a sequence of primitive values
+ * and vice versa. The serial form is not required to completely mimic the structure of the class, for example,
+ * a specific implementation may represent multiple integer values as a single string, omit or add some
+ * values that are present in the type, but not in the instance.
+ *
+ * For a more detailed explanation of the serialization process, please refer to [KSerializer] documentation.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreDeserializationStrategy")))
 @protocol BbnativesharedKotlinx_serialization_coreDeserializationStrategy
 @required
+
+/**
+ * Deserializes the value of type [T] using the format that is represented by the given [decoder].
+ * [deserialize] method is format-agnostic and operates with a high-level structured [Decoder] API.
+ * As long as most of the formats imply an arbitrary order of properties, deserializer should be able
+ * to decode these properties in an arbitrary order and in a format-agnostic way.
+ * For that purposes, [CompositeDecoder.decodeElementIndex]-based loop is used: decoder firstly
+ * signals property at which index it is ready to decode and then expects caller to decode
+ * property with the given index.
+ *
+ * Throws [SerializationException] if value cannot be deserialized.
+ *
+ * Example of deserialize method:
+ * ```
+ * class MyData(int: Int, stringList: List<String>, alwaysZero: Long)
+ *
+ * fun deserialize(decoder: Decoder): MyData = decoder.decodeStructure(descriptor) {
+ *     // decodeStructure decodes beginning and end of the structure
+ *     var int: Int? = null
+ *     var list: List<String>? = null
+ *     loop@ while (true) {
+ *         when (val index = decodeElementIndex(descriptor)) {
+ *             DECODE_DONE -> break@loop
+ *             0 -> {
+ *                 // Decode 'int' property as Int
+ *                 int = decodeIntElement(descriptor, index = 0)
+ *             }
+ *             1 -> {
+ *                 // Decode 'stringList' property as List<String>
+ *                 list = decodeSerializableElement(descriptor, index = 1, serializer<List<String>>())
+ *             }
+ *             else -> throw SerializationException("Unexpected index $index")
+ *         }
+ *      }
+ *     if (int == null || list == null) throwMissingFieldException()
+ *     // Always use 0 as a value for alwaysZero property because we decided to do so.
+ *     return MyData(int, list, alwaysZero = 0L)
+ * }
+ * ```
+ *
+ * @throws MissingFieldException if non-optional fields were not found during deserialization
+ * @throws SerializationException in case of any deserialization-specific error
+ * @throws IllegalArgumentException if the decoded input is not a valid instance of [T]
+ * @see KSerializer for additional information about general contracts and exception specifics
+ */
 - (id _Nullable)deserializeDecoder:(id<BbnativesharedKotlinx_serialization_coreDecoder>)decoder __attribute__((swift_name("deserialize(decoder:)")));
+
+/**
+ * Describes the structure of the serializable representation of [T], that current
+ * deserializer is able to deserialize.
+ */
 @property (readonly) id<BbnativesharedKotlinx_serialization_coreSerialDescriptor> descriptor __attribute__((swift_name("descriptor")));
 @end
 
+
+/**
+ * KSerializer is responsible for the representation of a serial form of a type [T]
+ * in terms of [encoders][Encoder] and [decoders][Decoder] and for constructing and deconstructing [T]
+ * from/to a sequence of encoding primitives. For classes marked with [@Serializable][Serializable], can be
+ * obtained from generated companion extension `.serializer()` or from [serializer<T>()][serializer] function.
+ *
+ * Serialization is decoupled from the encoding process to make it completely format-agnostic.
+ * Serialization represents a type as its serial form and is abstracted from the actual
+ * format (whether its JSON, ProtoBuf or a hashing) and unaware of the underlying storage
+ * (whether it is a string builder, byte array or a network socket), while
+ * encoding/decoding is abstracted from a particular type and its serial form and is responsible
+ * for transforming primitives ("here in an int property 'foo'" call from a serializer) into a particular
+ * format-specific representation ("for a given int, append a property name in quotation marks,
+ * then append a colon, then append an actual value" for JSON) and how to retrieve a primitive
+ * ("give me an int that is 'foo' property") from the underlying representation ("expect the next string to be 'foo',
+ * parse it, then parse colon, then parse a string until the next comma as an int and return it).
+ *
+ * Serial form consists of a structural description, declared by the [descriptor] and
+ * actual serialization and deserialization processes, defined by the corresponding
+ * [serialize] and [deserialize] methods implementation.
+ *
+ * Structural description specifies how the [T] is represented in the serial form:
+ * its [kind][SerialKind] (e.g. whether it is represented as a primitive, a list or a class),
+ * its [elements][SerialDescriptor.elementNames] and their [positional names][SerialDescriptor.getElementName].
+ *
+ * Serialization process is defined as a sequence of calls to an [Encoder], and transforms a type [T]
+ * into a stream of format-agnostic primitives that represent [T], such as "here is an int, here is a double
+ * and here is another nested object". It can be demonstrated by the example:
+ * ```
+ * class MyData(int: Int, stringList: List<String>, alwaysZero: Long)
+ *
+ * // .. serialize method of a corresponding serializer
+ * fun serialize(encoder: Encoder, value: MyData): Unit = encoder.encodeStructure(descriptor) {
+ *     // encodeStructure encodes beginning and end of the structure
+ *     // encode 'int' property as Int
+ *     encodeIntElement(descriptor, index = 0, value.int)
+ *     // encode 'stringList' property as List<String>
+ *     encodeSerializableElement(descriptor, index = 1, serializer<List<String>>, value.stringList)
+ *     // don't encode 'alwaysZero' property because we decided to do so
+ * } // end of the structure
+ * ```
+ *
+ * Deserialization process is symmetric and uses [Decoder].
+ *
+ * ### Exception types for `KSerializer` implementation
+ *
+ * Implementations of [serialize] and [deserialize] methods are allowed to throw
+ * any subtype of [IllegalArgumentException] in order to indicate serialization
+ * and deserialization errors.
+ *
+ * For serializer implementations, it is recommended to throw subclasses of [SerializationException] for
+ * any serialization-specific errors related to invalid or unsupported format of the data
+ * and [IllegalStateException] for errors during validation of the data.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreKSerializer")))
 @protocol BbnativesharedKotlinx_serialization_coreKSerializer <BbnativesharedKotlinx_serialization_coreSerializationStrategy, BbnativesharedKotlinx_serialization_coreDeserializationStrategy>
 @required
 @end
 
+
+/**
+ * [SerializersModule] is a collection of serializers used by [ContextualSerializer] and [PolymorphicSerializer]
+ * to override or provide serializers at the runtime, whereas at the compile-time they provided by the serialization plugin.
+ * It can be considered as a map where serializers can be found using their statically known KClasses.
+ *
+ * To enable runtime serializers resolution, one of the special annotations must be used on target types
+ * ([Polymorphic] or [Contextual]), and a serial module with serializers should be used during construction of [SerialFormat].
+ *
+ * Serializers module can be built with `SerializersModule {}` builder function.
+ * Empty module can be obtained with `EmptySerializersModule()` factory function.
+ *
+ * @see Contextual
+ * @see Polymorphic
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreSerializersModule")))
 @interface BbnativesharedKotlinx_serialization_coreSerializersModule : BbnativesharedBase
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * Copies contents of this module to the given [collector].
+ */
 - (void)dumpToCollector:(id<BbnativesharedKotlinx_serialization_coreSerializersModuleCollector>)collector __attribute__((swift_name("dumpTo(collector:)")));
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * Returns a contextual serializer associated with a given [kClass].
+ * If given class has generic parameters and module has provider for [kClass],
+ * [typeArgumentsSerializers] are used to create serializer.
+ * This method is used in context-sensitive operations on a property marked with [Contextual] by a [ContextualSerializer].
+ *
+ * @see SerializersModuleBuilder.contextual
+ */
 - (id<BbnativesharedKotlinx_serialization_coreKSerializer> _Nullable)getContextualKClass:(id<BbnativesharedKotlinKClass>)kClass typeArgumentsSerializers:(NSArray<id<BbnativesharedKotlinx_serialization_coreKSerializer>> *)typeArgumentsSerializers __attribute__((swift_name("getContextual(kClass:typeArgumentsSerializers:)")));
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * Returns a polymorphic serializer registered for a class of the given [value] in the scope of [baseClass].
+ */
 - (id<BbnativesharedKotlinx_serialization_coreSerializationStrategy> _Nullable)getPolymorphicBaseClass:(id<BbnativesharedKotlinKClass>)baseClass value:(id)value __attribute__((swift_name("getPolymorphic(baseClass:value:)")));
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * Returns a polymorphic deserializer registered for a [serializedClassName] in the scope of [baseClass]
+ * or default value constructed from [serializedClassName] if a default serializer provider was registered.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy> _Nullable)getPolymorphicBaseClass:(id<BbnativesharedKotlinKClass>)baseClass serializedClassName:(NSString * _Nullable)serializedClassName __attribute__((swift_name("getPolymorphic(baseClass:serializedClassName:)")));
 @end
 
@@ -5135,14 +6923,16 @@ __attribute__((swift_name("KotlinContinuation")))
  * @note annotations
  *   kotlin.SinceKotlin(version="1.3")
  *   kotlin.ExperimentalStdlibApi
+ *   kotlin.DeprecatedSinceKotlin(warningSince="2.4")
 */
 __attribute__((swift_name("KotlinAbstractCoroutineContextKey")))
 @interface BbnativesharedKotlinAbstractCoroutineContextKey<B, E> : BbnativesharedBase <BbnativesharedKotlinCoroutineContextKey>
-- (instancetype)initWithBaseKey:(id<BbnativesharedKotlinCoroutineContextKey>)baseKey safeCast:(E _Nullable (^)(id<BbnativesharedKotlinCoroutineContextElement> element))safeCast __attribute__((swift_name("init(baseKey:safeCast:)"))) __attribute__((objc_designated_initializer));
+- (instancetype)initWithBaseKey:(id<BbnativesharedKotlinCoroutineContextKey>)baseKey safeCast:(E _Nullable (^)(id<BbnativesharedKotlinCoroutineContextElement>))safeCast __attribute__((swift_name("init(baseKey:safeCast:)"))) __attribute__((objc_designated_initializer)) __attribute__((deprecated("Polymorphic coroutine context keys are error-prone, difficult to implement correctly, and can encourage depending on implementation details. Prefer retrieving the element by its base key and casting it explicitly when needed or introducing a dedicated extension property.")));
 @end
 
 
-/**
+/** @suppress
+ *
  * @note annotations
  *   kotlin.ExperimentalStdlibApi
 */
@@ -5150,15 +6940,27 @@ __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Kotlinx_coroutines_coreCoroutineDispatcher.Key")))
 @interface BbnativesharedKotlinx_coroutines_coreCoroutineDispatcherKey : BbnativesharedKotlinAbstractCoroutineContextKey<id<BbnativesharedKotlinContinuationInterceptor>, BbnativesharedKotlinx_coroutines_coreCoroutineDispatcher *>
 + (instancetype)alloc __attribute__((unavailable));
+
+/** @suppress */
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
-- (instancetype)initWithBaseKey:(id<BbnativesharedKotlinCoroutineContextKey>)baseKey safeCast:(id<BbnativesharedKotlinCoroutineContextElement> _Nullable (^)(id<BbnativesharedKotlinCoroutineContextElement> element))safeCast __attribute__((swift_name("init(baseKey:safeCast:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
+- (instancetype)initWithBaseKey:(id<BbnativesharedKotlinCoroutineContextKey>)baseKey safeCast:(id<BbnativesharedKotlinCoroutineContextElement> _Nullable (^)(id<BbnativesharedKotlinCoroutineContextElement>))safeCast __attribute__((swift_name("init(baseKey:safeCast:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
 + (instancetype)key __attribute__((swift_name("init()")));
 @property (class, readonly, getter=shared) BbnativesharedKotlinx_coroutines_coreCoroutineDispatcherKey *shared __attribute__((swift_name("shared")));
 @end
 
+
+/**
+ * A runnable task for [CoroutineDispatcher.dispatch].
+ *
+ * Equivalent to the type `() -> Unit`.
+ */
 __attribute__((swift_name("Kotlinx_coroutines_coreRunnable")))
 @protocol BbnativesharedKotlinx_coroutines_coreRunnable
 @required
+
+/**
+ * @suppress
+ */
 - (void)run __attribute__((swift_name("run()")));
 @end
 
@@ -5179,32 +6981,65 @@ __attribute__((swift_name("KotlinInstant.Companion")))
 @property (readonly) BbnativesharedKotlinInstant *DISTANT_PAST __attribute__((swift_name("DISTANT_PAST")));
 @end
 
+
+/**
+ * The default instance of [Json] with default configuration.
+ *
+ * Example of usage:
+ * ```
+ * @Serializable
+ * class Project(val name: String, val language: String)
+ *
+ * val data = Project("kotlinx.serialization", "Kotlin")
+ * // Prints {"name":"kotlinx.serialization","language":"Kotlin"}
+ * println(Json.encodeToString(data))
+ * ```
+ */
 __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Kotlinx_serialization_jsonJson.Default")))
 @interface BbnativesharedKotlinx_serialization_jsonJsonDefault : BbnativesharedKotlinx_serialization_jsonJson
 + (instancetype)alloc __attribute__((unavailable));
+
+/**
+ * The default instance of [Json] with default configuration.
+ *
+ * Example of usage:
+ * ```
+ * @Serializable
+ * class Project(val name: String, val language: String)
+ *
+ * val data = Project("kotlinx.serialization", "Kotlin")
+ * // Prints {"name":"kotlinx.serialization","language":"Kotlin"}
+ * println(Json.encodeToString(data))
+ * ```
+ */
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 + (instancetype)default_ __attribute__((swift_name("init()")));
 @property (class, readonly, getter=shared) BbnativesharedKotlinx_serialization_jsonJsonDefault *shared __attribute__((swift_name("shared")));
 @end
 
+
+/**
+ * Configuration of the current [Json] instance available through [Json.configuration]
+ * and configured with [JsonBuilder] constructor.
+ *
+ * Can be used for debug purposes and for custom Json-specific serializers
+ * via [JsonEncoder] and [JsonDecoder].
+ *
+ * Standalone configuration object is meaningless and can nor be used outside the
+ * [Json], neither new [Json] instance can be created from it.
+ *
+ * Detailed description of each property is available in [JsonBuilder] class.
+ */
 __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Kotlinx_serialization_jsonJsonConfiguration")))
 @interface BbnativesharedKotlinx_serialization_jsonJsonConfiguration : BbnativesharedBase
-- (NSString *)description __attribute__((swift_name("description()")));
 
-/**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+/** @suppress Dokka **/
+- (NSString *)description __attribute__((swift_name("description()")));
 @property (readonly) BOOL allowComments __attribute__((swift_name("allowComments")));
 @property (readonly) BOOL allowSpecialFloatingPointValues __attribute__((swift_name("allowSpecialFloatingPointValues")));
 @property (readonly) BOOL allowStructuredMapKeys __attribute__((swift_name("allowStructuredMapKeys")));
-
-/**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
 @property (readonly) BOOL allowTrailingComma __attribute__((swift_name("allowTrailingComma")));
 @property (readonly) NSString *classDiscriminator __attribute__((swift_name("classDiscriminator")));
 
@@ -5212,15 +7047,16 @@ __attribute__((swift_name("Kotlinx_serialization_jsonJsonConfiguration")))
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
-@property BbnativesharedKotlinx_serialization_jsonClassDiscriminatorMode *classDiscriminatorMode __attribute__((swift_name("classDiscriminatorMode")));
+@property (readonly) BbnativesharedKotlinx_serialization_jsonClassDiscriminatorMode *classDiscriminatorMode __attribute__((swift_name("classDiscriminatorMode")));
 @property (readonly) BOOL coerceInputValues __attribute__((swift_name("coerceInputValues")));
+@property (readonly) BOOL decodeEnumsCaseInsensitive __attribute__((swift_name("decodeEnumsCaseInsensitive")));
+@property (readonly) BOOL encodeDefaults __attribute__((swift_name("encodeDefaults")));
 
 /**
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
-@property (readonly) BOOL decodeEnumsCaseInsensitive __attribute__((swift_name("decodeEnumsCaseInsensitive")));
-@property (readonly) BOOL encodeDefaults __attribute__((swift_name("encodeDefaults")));
+@property (readonly) BOOL exceptionsWithDebugInfo __attribute__((swift_name("exceptionsWithDebugInfo")));
 @property (readonly) BOOL explicitNulls __attribute__((swift_name("explicitNulls")));
 @property (readonly) BOOL ignoreUnknownKeys __attribute__((swift_name("ignoreUnknownKeys")));
 @property (readonly) BOOL isLenient __attribute__((swift_name("isLenient")));
@@ -5229,13 +7065,9 @@ __attribute__((swift_name("Kotlinx_serialization_jsonJsonConfiguration")))
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
+@property (readonly) int32_t maxNestingDepth __attribute__((swift_name("maxNestingDepth")));
 @property (readonly) id<BbnativesharedKotlinx_serialization_jsonJsonNamingStrategy> _Nullable namingStrategy __attribute__((swift_name("namingStrategy")));
 @property (readonly) BOOL prettyPrint __attribute__((swift_name("prettyPrint")));
-
-/**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
 @property (readonly) NSString *prettyPrintIndent __attribute__((swift_name("prettyPrintIndent")));
 @property (readonly) BOOL useAlternativeNames __attribute__((swift_name("useAlternativeNames")));
 @property (readonly) BOOL useArrayPolymorphism __attribute__((swift_name("useArrayPolymorphism")));
@@ -5271,121 +7103,1058 @@ __attribute__((swift_name("KotlinTimeMark")))
 - (id<BbnativesharedKotlinTimeMark>)plusDuration:(int64_t)duration __attribute__((swift_name("plus(duration:)")));
 @end
 
+
+/**
+ * Class representing single JSON element.
+ * Can be [JsonPrimitive], [JsonArray] or [JsonObject].
+ *
+ * [JsonElement.toString] properly prints JSON tree as valid JSON, taking into account quoted values and primitives.
+ * Whole hierarchy is serializable, but only when used with [Json] as [JsonElement] is purely JSON-specific structure
+ * which has a meaningful schemaless semantics only for JSON.
+ *
+ * The whole hierarchy is [serializable][Serializable] only by [Json] format.
+ */
 __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Kotlinx_serialization_jsonJsonElement.Companion")))
 @interface BbnativesharedKotlinx_serialization_jsonJsonElementCompanion : BbnativesharedBase
 + (instancetype)alloc __attribute__((unavailable));
+
+/**
+ * Class representing single JSON element.
+ * Can be [JsonPrimitive], [JsonArray] or [JsonObject].
+ *
+ * [JsonElement.toString] properly prints JSON tree as valid JSON, taking into account quoted values and primitives.
+ * Whole hierarchy is serializable, but only when used with [Json] as [JsonElement] is purely JSON-specific structure
+ * which has a meaningful schemaless semantics only for JSON.
+ *
+ * The whole hierarchy is [serializable][Serializable] only by [Json] format.
+ */
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 + (instancetype)companion __attribute__((swift_name("init()")));
 @property (class, readonly, getter=shared) BbnativesharedKotlinx_serialization_jsonJsonElementCompanion *shared __attribute__((swift_name("shared")));
+
+/**
+ * Class representing single JSON element.
+ * Can be [JsonPrimitive], [JsonArray] or [JsonObject].
+ *
+ * [JsonElement.toString] properly prints JSON tree as valid JSON, taking into account quoted values and primitives.
+ * Whole hierarchy is serializable, but only when used with [Json] as [JsonElement] is purely JSON-specific structure
+ * which has a meaningful schemaless semantics only for JSON.
+ *
+ * The whole hierarchy is [serializable][Serializable] only by [Json] format.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreKSerializer>)serializer __attribute__((swift_name("serializer()")));
 @end
 
+
+/**
+ * Encoder is a core serialization primitive that encapsulates the knowledge of the underlying
+ * format and its storage, exposing only structural methods to the serializer, making it completely
+ * format-agnostic. Serialization process transforms a single value into the sequence of its
+ * primitive elements, also called its serial form, while encoding transforms these primitive elements into an actual
+ * format representation: JSON string, ProtoBuf ByteArray, in-memory map representation etc.
+ *
+ * Encoder provides high-level API that operates with basic primitive types, collections
+ * and nested structures. Internally, encoder represents output storage and operates with its state
+ * and lower level format-specific details.
+ *
+ * To be more specific, serialization transforms a value into a sequence of "here is an int, here is
+ * a double, here a list of strings and here is another object that is a nested int", while encoding
+ * transforms this sequence into a format-specific commands such as "insert opening curly bracket
+ * for a nested object start, insert a name of the value, and the value separated with colon for an int etc."
+ *
+ * The symmetric interface for the deserialization process is [Decoder].
+ *
+ * ### Serialization. Primitives
+ *
+ * If a class is represented as a single [primitive][PrimitiveKind] value in its serialized form,
+ * then one of the `encode*` methods (e.g. [encodeInt]) can be used directly.
+ *
+ * ### Serialization. Structured types.
+ *
+ * If a class is represented as a structure or has multiple values in its serialized form,
+ * `encode*` methods are not that helpful, because they do not allow working with collection types or establish structure boundaries.
+ * All these capabilities are delegated to the [CompositeEncoder] interface with a more specific API surface.
+ * To denote a structure start, [beginStructure] should be used.
+ * ```
+ * // Denote the structure start,
+ * val composite = encoder.beginStructure(descriptor)
+ * // Encoding all elements within the structure using 'composite'
+ * ...
+ * // Denote the structure end
+ * composite.endStructure(descriptor)
+ * ```
+ *
+ * E.g. if the encoder belongs to JSON format, then [beginStructure] will write an opening bracket
+ * (`{` or `[`, depending on the descriptor kind), returning the [CompositeEncoder] that is aware of colon separator,
+ * that should be appended between each key-value pair, whilst [CompositeEncoder.endStructure] will write a closing bracket.
+ *
+ * ### Exception guarantees
+ *
+ * For the regular exceptions, such as invalid input, conflicting serial names,
+ * [SerializationException] can be thrown by any encoder methods.
+ * It is recommended to declare a format-specific subclass of [SerializationException] and throw it.
+ *
+ * ### Exception safety
+ *
+ * In general, catching [SerializationException] from any of `encode*` methods is not allowed and produces unspecified behaviour.
+ * After thrown exception, the current encoder is left in an arbitrary state, no longer suitable for further encoding.
+ *
+ * ### Format encapsulation
+ *
+ * For example, for the following serializer:
+ * ```
+ * class StringHolder(val stringValue: String)
+ *
+ * object StringPairDeserializer : SerializationStrategy<StringHolder> {
+ *    override val descriptor = ...
+ *
+ *    override fun serializer(encoder: Encoder, value: StringHolder) {
+ *        // Denotes start of the structure, StringHolder is not a "plain" data type
+ *        val composite = encoder.beginStructure(descriptor)
+ *        // Encode the nested string value
+ *        composite.encodeStringElement(descriptor, index = 0)
+ *        // Denotes end of the structure
+ *        composite.endStructure(descriptor)
+ *    }
+ * }
+ * ```
+ *
+ * This serializer does not know anything about the underlying storage and will work with any properly-implemented encoder.
+ * JSON, for example, writes an opening bracket `{` during the `beginStructure` call, writes `stringValue` key along
+ * with its value in `encodeStringElement` and writes the closing bracket `}` during the `endStructure`.
+ * XML would do roughly the same, but with different separators and structures, while ProtoBuf
+ * machinery could be completely different.
+ * In any case, all these parsing details are encapsulated by an encoder.
+ *
+ * ### Encoder implementation.
+ *
+ * While being strictly typed, an underlying format can transform actual types in the way it wants.
+ * For example, a format can support only string types and encode/decode all primitives in a string form:
+ * ```
+ * StringFormatEncoder : Encoder {
+ *
+ *     ...
+ *     override fun encodeDouble(value: Double) = encodeString(value.toString())
+ *     override fun encodeInt(value: Int) = encodeString(value.toString())
+ *     ...
+ * }
+ * ```
+ *
+ * ### Not stable for inheritance
+ *
+ * `Encoder` interface is not stable for inheritance in 3rd party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreEncoder")))
 @protocol BbnativesharedKotlinx_serialization_coreEncoder
 @required
+
+/**
+ * Encodes the beginning of the collection with size [collectionSize] and the given serializer of its type parameters.
+ * This method has to be implemented only if you need to know collection size in advance, otherwise, [beginStructure] can be used.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreCompositeEncoder>)beginCollectionDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor collectionSize:(int32_t)collectionSize __attribute__((swift_name("beginCollection(descriptor:collectionSize:)")));
+
+/**
+ * Encodes the beginning of the nested structure in a serialized form
+ * and returns [CompositeDecoder] responsible for encoding this very structure.
+ * E.g the hierarchy:
+ * ```
+ * class StringHolder(val stringValue: String)
+ * class Holder(val stringHolder: StringHolder)
+ * ```
+ *
+ * with the following serialized form in JSON:
+ * ```
+ * {
+ *   "stringHolder" : { "stringValue": "value" }
+ * }
+ * ```
+ *
+ * will be roughly represented as the following sequence of calls:
+ * ```
+ * // Holder serializer
+ * fun serialize(encoder: Encoder, value: Holder) {
+ *     val composite = encoder.beginStructure(descriptor) // the very first opening bracket '{'
+ *     composite.encodeSerializableElement(descriptor, 0, value.stringHolder) // Serialize nested StringHolder
+ *     composite.endStructure(descriptor) // The very last closing bracket
+ * }
+ *
+ * // StringHolder serializer
+ * fun serialize(encoder: Encoder, value: StringHolder) {
+ *     val composite = encoder.beginStructure(descriptor) // One more '{' when the key "stringHolder" is already written
+ *     composite.encodeStringElement(descriptor, 0, value.stringValue) // Serialize actual value
+ *     composite.endStructure(descriptor) // Closing bracket
+ * }
+ * ```
+ */
 - (id<BbnativesharedKotlinx_serialization_coreCompositeEncoder>)beginStructureDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("beginStructure(descriptor:)")));
+
+/**
+ * Encodes a boolean value.
+ * Corresponding kind is [PrimitiveKind.BOOLEAN].
+ */
 - (void)encodeBooleanValue:(BOOL)value __attribute__((swift_name("encodeBoolean(value:)")));
+
+/**
+ * Encodes a single byte value.
+ * Corresponding kind is [PrimitiveKind.BYTE].
+ */
 - (void)encodeByteValue:(int8_t)value __attribute__((swift_name("encodeByte(value:)")));
+
+/**
+ * Encodes a 16-bit unicode character value.
+ * Corresponding kind is [PrimitiveKind.CHAR].
+ */
 - (void)encodeCharValue:(unichar)value __attribute__((swift_name("encodeChar(value:)")));
+
+/**
+ * Encodes a 64-bit IEEE 754 floating point value.
+ * Corresponding kind is [PrimitiveKind.DOUBLE].
+ */
 - (void)encodeDoubleValue:(double)value __attribute__((swift_name("encodeDouble(value:)")));
+
+/**
+ * Encodes a enum value that is stored at the [index] in [enumDescriptor] elements collection.
+ * Corresponding kind is [SerialKind.ENUM].
+ *
+ * E.g. for the enum `enum class Letters { A, B, C, D }` and
+ * serializable value "C", [encodeEnum] method should be called with `2` as am index.
+ *
+ * This method does not imply any restrictions on the output format,
+ * the format is free to store the enum by its name, index, ordinal or any other
+ */
 - (void)encodeEnumEnumDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)enumDescriptor index:(int32_t)index __attribute__((swift_name("encodeEnum(enumDescriptor:index:)")));
+
+/**
+ * Encodes a 32-bit IEEE 754 floating point value.
+ * Corresponding kind is [PrimitiveKind.FLOAT].
+ */
 - (void)encodeFloatValue:(float)value __attribute__((swift_name("encodeFloat(value:)")));
+
+/**
+ * Returns [Encoder] for encoding an underlying type of a value class in an inline manner.
+ * [descriptor] describes a serializable value class.
+ *
+ * Namely, for the `@Serializable @JvmInline value class MyInt(val my: Int)`,
+ * the following sequence is used:
+ * ```
+ * thisEncoder.encodeInline(MyInt.serializer().descriptor).encodeInt(my)
+ * ```
+ *
+ * Current encoder may return any other instance of [Encoder] class, depending on the provided [descriptor].
+ * For example, when this function is called on Json encoder with `UInt.serializer().descriptor`, the returned encoder is able
+ * to encode unsigned integers.
+ *
+ * Note that this function returns [Encoder] instead of the [CompositeEncoder]
+ * because value classes always have the single property.
+ * Calling [Encoder.beginStructure] on returned instance leads to an unspecified behavior and, in general, is prohibited.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreEncoder>)encodeInlineDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("encodeInline(descriptor:)")));
+
+/**
+ * Encodes a 32-bit integer value.
+ * Corresponding kind is [PrimitiveKind.INT].
+ */
 - (void)encodeIntValue:(int32_t)value __attribute__((swift_name("encodeInt(value:)")));
+
+/**
+ * Encodes a 64-bit integer value.
+ * Corresponding kind is [PrimitiveKind.LONG].
+ */
 - (void)encodeLongValue:(int64_t)value __attribute__((swift_name("encodeLong(value:)")));
 
 /**
+ * Notifies the encoder that value of a nullable type that is
+ * being serialized is not null. It should be called before writing a non-null value
+ * of nullable type:
+ * ```
+ * // Could be String? serialize method
+ * if (value != null) {
+ *     encoder.encodeNotNullMark()
+ *     encoder.encodeStringValue(value)
+ * } else {
+ *     encoder.encodeNull()
+ * }
+ * ```
+ *
+ * This method has a use in highly-performant binary formats and can
+ * be safely ignore by most of the regular formats.
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (void)encodeNotNullMark __attribute__((swift_name("encodeNotNullMark()")));
 
 /**
+ * Encodes `null` value.
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (void)encodeNull __attribute__((swift_name("encodeNull()")));
 
 /**
+ * Encodes the nullable [value] of type [T] by delegating the encoding process to the given [serializer].
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (void)encodeNullableSerializableValueSerializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeNullableSerializableValue(serializer:value:)")));
+
+/**
+ * Encodes the [value] of type [T] by delegating the encoding process to the given [serializer].
+ * For example, `encodeInt` call is equivalent to delegating integer encoding to [Int.serializer][Int.Companion.serializer]:
+ * `encodeSerializableValue(Int.serializer())`
+ */
 - (void)encodeSerializableValueSerializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeSerializableValue(serializer:value:)")));
+
+/**
+ * Encodes a 16-bit short value.
+ * Corresponding kind is [PrimitiveKind.SHORT].
+ */
 - (void)encodeShortValue:(int16_t)value __attribute__((swift_name("encodeShort(value:)")));
+
+/**
+ * Encodes a string value.
+ * Corresponding kind is [PrimitiveKind.STRING].
+ */
 - (void)encodeStringValue:(NSString *)value __attribute__((swift_name("encodeString(value:)")));
+
+/**
+ * Context of the current serialization process, including contextual and polymorphic serialization and,
+ * potentially, a format-specific configuration.
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
 @end
 
+
+/**
+ * Serial descriptor is an inherent property of [KSerializer] that describes the structure of the serializable type.
+ * The structure of the serializable type is not only the characteristic of the type itself, but also of the serializer as well,
+ * meaning that one type can have multiple descriptors that have completely different structures.
+ *
+ * For example, the class `class Color(val rgb: Int)` can have multiple serializable representations,
+ * such as `{"rgb": 255}`, `"#0000FF"`, `[0, 0, 255]` and `{"red": 0, "green": 0, "blue": 255}`.
+ * Representations are determined by serializers, and each such serializer has its own descriptor that identifies
+ * each structure in a distinguishable and format-agnostic manner.
+ *
+ * ### Structure
+ * Serial descriptor is identified by its [name][serialName] and consists of a kind, potentially empty set of
+ * children elements, and additional metadata.
+ *
+ * * [serialName] uniquely identifies the descriptor (and the corresponding serializer) for non-generic types.
+ *   For generic types, the actual type substitution is omitted from the string representation, and the name
+ *   identifies the family of the serializers without type substitutions. However, type substitution is accounted for
+ *   in [equals] and [hashCode] operations, meaning that descriptors of generic classes with the same name but different type
+ *   arguments are not equal to each other.
+ *   [serialName] is typically used to specify the type of the target class during serialization of polymorphic and sealed
+ *   classes, for observability and diagnostics.
+ * * [Kind][SerialKind] defines what this descriptor represents: primitive, enum, object, collection, etc.
+ * * Children elements are represented as serial descriptors as well and define the structure of the type's elements.
+ * * Metadata carries additional information, such as [nullability][nullable], [optionality][isElementOptional]
+ *   and [serial annotations][getElementAnnotations].
+ *
+ * ### Usages
+ * There are two general usages of the descriptors: THE serialization process and serialization introspection.
+ *
+ * #### Serialization
+ * Serial descriptor is used as a bridge between decoders/encoders and serializers.
+ * When asking for a next element, the serializer provides an expected descriptor to the decoder, and,
+ * based on the descriptor content, the decoder decides how to parse its input.
+ * In JSON, for example, when the encoder is asked to encode the next element and this element
+ * is a subtype of [List], the encoder receives a descriptor with [StructureKind.LIST] and, based on that,
+ * first writes an opening square bracket before writing the content of the list.
+ *
+ * Serial descriptor _encapsulates_ the structure of the data, so serializers can be free from
+ * format-specific details. `ListSerializer` knows nothing about JSON and square brackets, providing
+ * only the structure of the data and delegating encoding decision to the format itself.
+ *
+ * #### Introspection
+ * Another usage of a serial descriptor is type introspection without its serialization.
+ * Introspection can be used to check whether the given serializable class complies the
+ * corresponding scheme and to generate JSON or ProtoBuf schema from the given class.
+ *
+ * ### Indices
+ * Serial descriptor API operates with children indices.
+ * For the fixed-size structures, such as regular classes, index is represented by a value in
+ * the range from zero to [elementsCount] and represent and index of the property in this class.
+ * Consequently, primitives do not have children and their element count is zero.
+ *
+ * For collections and maps indices do not have a fixed bound. Regular collections descriptors usually
+ * have one element (`T`, maps have two, one for keys and one for values), but potentially unlimited
+ * number of actual children values. Valid indices range is not known statically,
+ * and implementations of such a descriptor should provide consistent and unbounded names and indices.
+ *
+ * In practice, for regular classes it is allowed to invoke `getElement*(index)` methods
+ * with an index from `0` to [elementsCount] range and the element at the particular index corresponds to the
+ * serializable property at the given position.
+ * For collections and maps, index parameter for `getElement*(index)` methods should be non-negative and is effectively bounded
+ * by the maximal number of collection/map elements.
+ *
+ * ### Thread-safety and mutability
+ * Serial descriptor implementation should be immutable and, thus, thread-safe.
+ *
+ * ### Equality and caching
+ * Serial descriptor can be used as a unique identifier for format-specific data or schemas and
+ * this implies the following restrictions on its `equals` and `hashCode`:
+ *
+ * An [equals] implementation should use both [serialName] and elements structure.
+ * Comparing [elementDescriptors] directly is discouraged,
+ * because it may cause a stack overflow error, e.g., if a serializable class `T` contains elements of type `T`.
+ * To avoid it, a serial descriptor implementation should compare only descriptors
+ * of class' type parameters, in a way that `serializer<Box<Int>>().descriptor != serializer<Box<String>>().descriptor`.
+ * If type parameters are equal, descriptor structure should be compared by using children elements
+ * descriptors' [serialName]s, which correspond to class names
+ * (do not confuse with elements' own names, which correspond to properties' names); and/or other [SerialDescriptor]
+ * properties, such as [kind].
+ * An example of [equals] implementation:
+ * ```
+ * if (this === other) return true
+ * if (other::class != this::class) return false
+ * if (serialName != other.serialName) return false
+ * if (!typeParametersAreEqual(other)) return false
+ * if (this.elementDescriptors().map { it.serialName } != other.elementDescriptors().map { it.serialName }) return false
+ * return true
+ * ```
+ *
+ * [hashCode] implementation should use the same properties for computing the result.
+ *
+ * ### User-defined serial descriptors
+ * The best way to define a custom descriptor is to use [buildClassSerialDescriptor] builder function, where
+ * for each serializable property the corresponding element is declared.
+ *
+ * Example:
+ * ```
+ * // Class with custom serializer and custom serial descriptor
+ * class Data(
+ *     val intField: Int, // This field is ignored by custom serializer
+ *     val longField: Long, // This field is written as long, but in serialized form is named as "_longField"
+ *     val stringList: List<String> // This field is written as regular list of strings
+ * )
+ *
+ * // Descriptor for such class:
+ * buildClassSerialDescriptor("my.package.Data") {
+ *     // intField is deliberately ignored by serializer -- not present in the descriptor as well
+ *     element<Long>("_longField") // longField is named as _longField
+ *     element("stringField", listSerialDescriptor<String>())
+ * }
+ *
+ * // Example of 'serialize' function for such descriptor
+ * override fun serialize(encoder: Encoder, value: Data) {
+ *     encoder.encodeStructure(descriptor) {
+ *         encodeLongElement(descriptor, 0, value.longField) // Will be written as "_longField" because descriptor's child at index 0 says so
+ *         encodeSerializableElement(descriptor, 1, ListSerializer(String.serializer()), value.stringList)
+ *     }
+ * }
+ * ```
+ *
+ * For classes that are represented as a single primitive value, [PrimitiveSerialDescriptor] builder function can be used instead.
+ *
+ * ### Consistency violations
+ * An implementation of [SerialDescriptor] should be consistent with the implementation of the corresponding [KSerializer].
+ * Yet it is not type-checked statically, thus making it possible to declare a non-consistent implementation of descriptor and serializer.
+ * In such cases, the behavior of an underlying format is unspecified and may lead to both runtime errors and encoding of
+ * corrupted data that is impossible to decode back.
+ *
+ * ### Not for implementation
+ *
+ * `SerialDescriptor` interface should not be implemented in 3rd party libraries, as new methods
+ * might be added to this interface when kotlinx.serialization adds support for new Kotlin features.
+ * This interface is safe to use and construct via [buildClassSerialDescriptor], [PrimitiveSerialDescriptor], and `SerialDescriptor` factory function.
+ *
+ * @note annotations
+ *   kotlin.SubclassOptInRequired(markerClass=[NormalClass(value=kotlinx/serialization/SealedSerializationApi)])
+*/
 __attribute__((swift_name("Kotlinx_serialization_coreSerialDescriptor")))
 @protocol BbnativesharedKotlinx_serialization_coreSerialDescriptor
 @required
+
+/**
+ * Returns serial annotations of the child element at the given [index].
+ * This method differs from `getElementDescriptor(index).annotations` by reporting only
+ * element-specific annotations:
+ * ```
+ * @Serializable
+ * @OnClassSerialAnnotation
+ * class Nested(...)
+ *
+ * @Serializable
+ * class Outer(@OnPropertySerialAnnotation val nested: Nested)
+ *
+ * val outerDescriptor = Outer.serializer().descriptor
+ *
+ * outerDescriptor.getElementAnnotations(0) // Returns [@OnPropertySerialAnnotation]
+ * outerDescriptor.getElementDescriptor(0).annotations // Returns [@OnClassSerialAnnotation]
+ * ```
+ * Only annotations marked with [SerialInfo] are added to the resulting list.
+ *
+ * @throws IndexOutOfBoundsException for an illegal [index] values.
+ * @throws IllegalStateException if the current descriptor does not support children elements (e.g. is a primitive).
+ */
 - (NSArray<id<BbnativesharedKotlinAnnotation>> *)getElementAnnotationsIndex:(int32_t)index __attribute__((swift_name("getElementAnnotations(index:)")));
+
+/**
+ * Retrieves the descriptor of the child element for the given [index].
+ * For the property of type `T` on the position `i`, `getElementDescriptor(i)` yields the same result
+ * as for `T.serializer().descriptor`, if the serializer for this property is not explicitly overridden
+ * with `@Serializable(with = ...`)`, [Polymorphic] or [Contextual].
+ * This method can be used to completely introspect the type that the current descriptor describes.
+ *
+ * Example:
+ * ```
+ * @Serializable
+ * @OnClassSerialAnnotation
+ * class Nested(...)
+ *
+ * @Serializable
+ * class Outer(val nested: Nested)
+ *
+ * val outerDescriptor = Outer.serializer().descriptor
+ *
+ * outerDescriptor.getElementDescriptor(0).serialName // Returns "Nested"
+ * outerDescriptor.getElementDescriptor(0).annotations // Returns [@OnClassSerialAnnotation]
+ * ```
+ *
+ * @throws IndexOutOfBoundsException for illegal [index] values.
+ * @throws IllegalStateException if the current descriptor does not support children elements (e.g. is a primitive).
+ */
 - (id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)getElementDescriptorIndex:(int32_t)index __attribute__((swift_name("getElementDescriptor(index:)")));
+
+/**
+ * Returns an index in the children list of the given element by its name or [CompositeDecoder.UNKNOWN_NAME]
+ * if there is no such element.
+ * The resulting index, if it is not [CompositeDecoder.UNKNOWN_NAME], is guaranteed to be usable with [getElementName].
+ *
+ * Example:
+ *
+ * ```
+ * @Serializable
+ * class User(val name: String, val alias: String?)
+ *
+ * val userDescriptor = User.serializer().descriptor
+ *
+ * userDescriptor.getElementIndex("name") // Returns 0
+ * userDescriptor.getElementIndex("alias") // Returns 1
+ * userDescriptor.getElementIndex("lastName") // Returns CompositeDecoder.UNKNOWN_NAME = -3
+ * ```
+ *
+ * @throws IllegalStateException if the current descriptor does not support children elements (e.g. is a primitive)
+ */
 - (int32_t)getElementIndexName:(NSString *)name __attribute__((swift_name("getElementIndex(name:)")));
+
+/**
+ * Returns a positional name of the child at the given [index].
+ * Positional name represents a corresponding property name in the class, associated with
+ * the current descriptor.
+ *
+ * Do not confuse with [serialName], which returns class name:
+ *
+ * ```
+ * package my.app
+ *
+ * @Serializable
+ * class User(val name: String)
+ *
+ * val userDescriptor = User.serializer().descriptor
+ *
+ * userDescriptor.serialName // Returns "my.app.User"
+ * userDescriptor.getElementName(0) // Returns "name"
+ * ```
+ *
+ * @throws IndexOutOfBoundsException for an illegal [index] values.
+ * @throws IllegalStateException if the current descriptor does not support children elements (e.g. is a primitive)
+ */
 - (NSString *)getElementNameIndex:(int32_t)index __attribute__((swift_name("getElementName(index:)")));
+
+/**
+ * Whether the element at the given [index] is optional (can be absent in serialized form).
+ * For generated descriptors, all elements that have a corresponding default parameter value are
+ * marked as optional. Custom serializers can treat optional values in a serialization-specific manner
+ * without a default parameters constraint.
+ *
+ * Example of optionality:
+ * ```
+ * @Serializable
+ * class Holder(
+ *     val a: Int, // isElementOptional(0) == false
+ *     val b: Int?, // isElementOptional(1) == false
+ *     val c: Int? = null, // isElementOptional(2) == true
+ *     val d: List<Int>, // isElementOptional(3) == false
+ *     val e: List<Int> = listOf(1), // isElementOptional(4) == true
+ * )
+ * ```
+ * Returns `false` for valid indices of collections, maps, and enums.
+ *
+ * @throws IndexOutOfBoundsException for an illegal [index] values.
+ * @throws IllegalStateException if the current descriptor does not support children elements (e.g. is a primitive).
+ */
 - (BOOL)isElementOptionalIndex:(int32_t)index __attribute__((swift_name("isElementOptional(index:)")));
+
+/**
+ * Returns serial annotations of the associated class.
+ * Serial annotations can be used to specify additional metadata that may be used during serialization.
+ * Only annotations marked with [SerialInfo] are added to the resulting list.
+ *
+ * Do not confuse with [getElementAnnotations]:
+ * ```
+ * @Serializable
+ * @OnClassSerialAnnotation
+ * class Nested(...)
+ *
+ * @Serializable
+ * class Outer(@OnPropertySerialAnnotation val nested: Nested)
+ *
+ * val outerDescriptor = Outer.serializer().descriptor
+ *
+ * outerDescriptor.getElementAnnotations(0) // Returns [@OnPropertySerialAnnotation]
+ * outerDescriptor.getElementDescriptor(0).annotations // Returns [@OnClassSerialAnnotation]
+ * ```
+ */
 @property (readonly) NSArray<id<BbnativesharedKotlinAnnotation>> *annotations __attribute__((swift_name("annotations")));
+
+/**
+ * The number of elements this descriptor describes, besides from the class itself.
+ * [elementsCount] describes the number of **semantic** elements, not the number
+ * of actual fields/properties in the serialized form, even though they frequently match.
+ *
+ * For example, for the following class
+ * `class Complex(val real: Long, val imaginary: Long)` the corresponding descriptor
+ * and the serialized form both have two elements, while for `List<Int>`
+ * the corresponding descriptor has a single element (`IntDescriptor`, the type of list element),
+ * but from zero up to `Int.MAX_VALUE` values in the serialized form:
+ *
+ * ```
+ * @Serializable
+ * class Complex(val real: Long, val imaginary: Long)
+ *
+ * Complex.serializer().descriptor.elementsCount // Returns 2
+ *
+ * @Serializable
+ * class OuterList(val list: List<Int>)
+ *
+ * OuterList.serializer().descriptor.getElementDescriptor(0).elementsCount // Returns 1
+ * ```
+ */
 @property (readonly) int32_t elementsCount __attribute__((swift_name("elementsCount")));
+
+/**
+ * Returns `true` if this descriptor describes a serializable value class which underlying value
+ * is serialized directly.
+ *
+ * This property is true for serializable `@JvmInline value` classes:
+ * ```
+ * @Serializable
+ * class User(val name: Name)
+ *
+ * @Serializable
+ * @JvmInline
+ * value class Name(val value: String)
+ *
+ * User.serializer().descriptor.isInline // false
+ * User.serializer().descriptor.getElementDescriptor(0).isInline // true
+ * Name.serializer().descriptor.isInline // true
+ * ```
+ */
 @property (readonly) BOOL isInline __attribute__((swift_name("isInline")));
+
+/**
+ * Whether the descriptor describes a nullable type.
+ * Returns `true` if associated serializer can serialize/deserialize nullable elements of the described type.
+ *
+ * Example:
+ *
+ * ```
+ * @Serializable
+ * class User(val name: String, val alias: String?)
+ *
+ * val userDescriptor = User.serializer().descriptor
+ *
+ * userDescriptor.isNullable // Returns false
+ * userDescriptor.getElementDescriptor(0).isNullable // Returns false
+ * userDescriptor.getElementDescriptor(1).isNullable // Returns true
+ * ```
+ */
 @property (readonly) BOOL isNullable __attribute__((swift_name("isNullable")));
+
+/**
+ * The kind of the serialized form that determines **the shape** of the serialized data.
+ * Formats use serial kind to add and parse serializer-agnostic metadata to the result.
+ *
+ * For example, JSON format wraps [classes][StructureKind.CLASS] and [StructureKind.MAP] into
+ * brackets, while ProtoBuf just serialize these types in separate ways.
+ *
+ * Kind should be consistent with the implementation, for example, if it is a [primitive][PrimitiveKind],
+ * then its element count should be zero and vice versa.
+ *
+ * Example of introspecting kinds:
+ *
+ * ```
+ * @Serializable
+ * class User(val name: String)
+ *
+ * val userDescriptor = User.serializer().descriptor
+ *
+ * userDescriptor.kind // Returns StructureKind.CLASS
+ * userDescriptor.getElementDescriptor(0).kind // Returns PrimitiveKind.STRING
+ * ```
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerialKind *kind __attribute__((swift_name("kind")));
+
+/**
+ * Serial name of the descriptor that identifies a pair of the associated serializer and target class.
+ *
+ * For generated and default serializers, the serial name is equal to the corresponding class's fully qualified name
+ * or, if overridden, [SerialName].
+ * Custom serializers should provide a unique serial name that identifies both the serializable class and
+ * the serializer itself, ignoring type arguments if they are present, for example: `my.package.LongAsTrimmedString`.
+ *
+ * Do not confuse with [getElementName], which returns property name:
+ *
+ * ```
+ * package my.app
+ *
+ * @Serializable
+ * class User(val name: String)
+ *
+ * val userDescriptor = User.serializer().descriptor
+ *
+ * userDescriptor.serialName // Returns "my.app.User"
+ * userDescriptor.getElementName(0) // Returns "name"
+ * ```
+ */
 @property (readonly) NSString *serialName __attribute__((swift_name("serialName")));
 @end
 
+
+/**
+ * Decoder is a core deserialization primitive that encapsulates the knowledge of the underlying
+ * format and an underlying storage, exposing only structural methods to the deserializer, making it completely
+ * format-agnostic. Deserialization process takes a decoder and asks him for a sequence of primitive elements,
+ * defined by a deserializer serial form, while decoder knows how to retrieve these primitive elements from an actual format
+ * representations.
+ *
+ * Decoder provides high-level API that operates with basic primitive types, collections
+ * and nested structures. Internally, the decoder represents input storage, and operates with its state
+ * and lower level format-specific details.
+ *
+ * To be more specific, serialization asks a decoder for a sequence of "give me an int, give me
+ * a double, give me a list of strings and give me another object that is a nested int", while decoding
+ * transforms this sequence into a format-specific commands such as "parse the part of the string until the next quotation mark
+ * as an int to retrieve an int, parse everything within the next curly braces to retrieve elements of a nested object etc."
+ *
+ * The symmetric interface for the serialization process is [Encoder].
+ *
+ * ### Deserialization. Primitives
+ *
+ * If a class is represented as a single [primitive][PrimitiveKind] value in its serialized form,
+ * then one of the `decode*` methods (e.g. [decodeInt]) can be used directly.
+ *
+ * ### Deserialization. Structured types
+ *
+ * If a class is represented as a structure or has multiple values in its serialized form,
+ * `decode*` methods are not that helpful, because format may not require a strict order of data
+ * (e.g. JSON or XML), do not allow working with collection types or establish structure boundaries.
+ * All these capabilities are delegated to the [CompositeDecoder] interface with a more specific API surface.
+ * To denote a structure start, [beginStructure] should be used.
+ * ```
+ * // Denote the structure start,
+ * val composite = decoder.beginStructure(descriptor)
+ * // Decode all elements within the structure using 'composite'
+ * ...
+ * // Denote the structure end
+ * composite.endStructure(descriptor)
+ * ```
+ *
+ * E.g. if the decoder belongs to JSON format, then [beginStructure] will parse an opening bracket
+ * (`{` or `[`, depending on the descriptor kind), returning the [CompositeDecoder] that is aware of colon separator,
+ * that should be read after each key-value pair, whilst [CompositeDecoder.endStructure] will parse a closing bracket.
+ *
+ * ### Exception guarantees
+ *
+ * For the regular exceptions, such as invalid input, missing control symbols or attributes, and unknown symbols,
+ * [SerializationException] can be thrown by any decoder methods. It is recommended to declare a format-specific
+ * subclass of [SerializationException] and throw it.
+ *
+ * ### Exception safety
+ *
+ * In general, catching [SerializationException] from any of `decode*` methods is not allowed and produces unspecified behavior.
+ * After thrown exception, the current decoder is left in an arbitrary state, no longer suitable for further decoding.
+ *
+ * ### Format encapsulation
+ *
+ * For example, for the following deserializer:
+ * ```
+ * class StringHolder(val stringValue: String)
+ *
+ * object StringPairDeserializer : DeserializationStrategy<StringHolder> {
+ *    override val descriptor = ...
+ *
+ *    override fun deserializer(decoder: Decoder): StringHolder {
+ *        // Denotes start of the structure, StringHolder is not a "plain" data type
+ *        val composite = decoder.beginStructure(descriptor)
+ *        if (composite.decodeElementIndex(descriptor) != 0)
+ *            throw MissingFieldException("Field 'stringValue' is missing")
+ *        // Decode the nested string value
+ *        val value = composite.decodeStringElement(descriptor, index = 0)
+ *        // Denotes end of the structure
+ *        composite.endStructure(descriptor)
+ *    }
+ * }
+ * ```
+ *
+ * This deserializer does not know anything about the underlying data and will work with any properly-implemented decoder.
+ * JSON, for example, parses an opening bracket `{` during the `beginStructure` call, checks that the next key
+ * after this bracket is `stringValue` (using the descriptor), returns the value after the colon as string value
+ * and parses closing bracket `}` during the `endStructure`.
+ * XML would do roughly the same, but with different separators and parsing structures, while ProtoBuf
+ * machinery could be completely different.
+ * In any case, all these parsing details are encapsulated by a decoder.
+ *
+ * ### Decoder implementation
+ *
+ * While being strictly typed, an underlying format can transform actual types in the way it wants.
+ * For example, a format can support only string types and encode/decode all primitives in a string form:
+ * ```
+ * StringFormatDecoder : Decoder {
+ *
+ *     ...
+ *     override fun decodeDouble(): Double = decodeString().toDouble()
+ *     override fun decodeInt(): Int = decodeString().toInt()
+ *     ...
+ * }
+ * ```
+ *
+ * ### Not stable for inheritance
+ *
+ * `Decoder` interface is not stable for inheritance in 3rd-party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreDecoder")))
 @protocol BbnativesharedKotlinx_serialization_coreDecoder
 @required
+
+/**
+ * Decodes the beginning of the nested structure in a serialized form
+ * and returns [CompositeDecoder] responsible for decoding this very structure.
+ *
+ * Typically, classes, collections and maps are represented as a nested structure in a serialized form.
+ * E.g. the following JSON
+ * ```
+ * {
+ *     "a": 2,
+ *     "b": { "nested": "c" }
+ *     "c": [1, 2, 3],
+ *     "d": null
+ * }
+ * ```
+ * has three nested structures: the very beginning of the data, "b" value and "c" value.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreCompositeDecoder>)beginStructureDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("beginStructure(descriptor:)")));
+
+/**
+ * Decodes a boolean value.
+ * Corresponding kind is [PrimitiveKind.BOOLEAN].
+ */
 - (BOOL)decodeBoolean __attribute__((swift_name("decodeBoolean()")));
+
+/**
+ * Decodes a single byte value.
+ * Corresponding kind is [PrimitiveKind.BYTE].
+ */
 - (int8_t)decodeByte __attribute__((swift_name("decodeByte()")));
+
+/**
+ * Decodes a 16-bit unicode character value.
+ * Corresponding kind is [PrimitiveKind.CHAR].
+ */
 - (unichar)decodeChar __attribute__((swift_name("decodeChar()")));
+
+/**
+ * Decodes a 64-bit IEEE 754 floating point value.
+ * Corresponding kind is [PrimitiveKind.DOUBLE].
+ */
 - (double)decodeDouble __attribute__((swift_name("decodeDouble()")));
+
+/**
+ * Decodes a enum value and returns its index in [enumDescriptor] elements collection.
+ * Corresponding kind is [SerialKind.ENUM].
+ *
+ * E.g. for the enum `enum class Letters { A, B, C, D }` and
+ * underlying input "C", [decodeEnum] method should return `2` as a result.
+ *
+ * This method does not imply any restrictions on the input format,
+ * the format is free to store the enum by its name, index, ordinal or any other enum representation.
+ */
 - (int32_t)decodeEnumEnumDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)enumDescriptor __attribute__((swift_name("decodeEnum(enumDescriptor:)")));
+
+/**
+ * Decodes a 32-bit IEEE 754 floating point value.
+ * Corresponding kind is [PrimitiveKind.FLOAT].
+ */
 - (float)decodeFloat __attribute__((swift_name("decodeFloat()")));
+
+/**
+ * Returns [Decoder] for decoding an underlying type of a value class in an inline manner.
+ * [descriptor] describes a target value class.
+ *
+ * Namely, for the `@Serializable @JvmInline value class MyInt(val my: Int)`, the following sequence is used:
+ * ```
+ * thisDecoder.decodeInline(MyInt.serializer().descriptor).decodeInt()
+ * ```
+ *
+ * Current decoder may return any other instance of [Decoder] class, depending on the provided [descriptor].
+ * For example, when this function is called on `Json` decoder with
+ * `UInt.serializer().descriptor`, the returned decoder is able to decode unsigned integers.
+ *
+ * Note that this function returns [Decoder] instead of the [CompositeDecoder]
+ * because value classes always have the single property.
+ *
+ * Calling [Decoder.beginStructure] on returned instance leads to an unspecified behavior and, in general, is prohibited.
+ */
 - (id<BbnativesharedKotlinx_serialization_coreDecoder>)decodeInlineDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("decodeInline(descriptor:)")));
+
+/**
+ * Decodes a 32-bit integer value.
+ * Corresponding kind is [PrimitiveKind.INT].
+ */
 - (int32_t)decodeInt __attribute__((swift_name("decodeInt()")));
+
+/**
+ * Decodes a 64-bit integer value.
+ * Corresponding kind is [PrimitiveKind.LONG].
+ */
 - (int64_t)decodeLong __attribute__((swift_name("decodeLong()")));
 
 /**
+ * Returns `true` if the current value in decoder is not null, false otherwise.
+ * This method is usually used to decode potentially nullable data:
+ * ```
+ * // Could be String? deserialize() method
+ * public fun deserialize(decoder: Decoder): String? {
+ *     if (decoder.decodeNotNullMark()) {
+ *         return decoder.decodeString()
+ *     } else {
+ *         return decoder.decodeNull()
+ *     }
+ * }
+ * ```
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (BOOL)decodeNotNullMark __attribute__((swift_name("decodeNotNullMark()")));
 
 /**
+ * Decodes the `null` value and returns it.
+ *
+ * It is expected that `decodeNotNullMark` was called
+ * prior to `decodeNull` invocation and the case when it returned `true` was handled.
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (BbnativesharedKotlinNothing * _Nullable)decodeNull __attribute__((swift_name("decodeNull()")));
 
 /**
+ * Decodes the nullable value of type [T] by delegating the decoding process to the given [deserializer].
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (id _Nullable)decodeNullableSerializableValueDeserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer __attribute__((swift_name("decodeNullableSerializableValue(deserializer:)")));
+
+/**
+ * Decodes the value of type [T] by delegating the decoding process to the given [deserializer].
+ * For example, `decodeInt` call is equivalent to delegating integer decoding to [Int.serializer][Int.Companion.serializer]:
+ * `decodeSerializableValue(Int.serializer())`
+ */
 - (id _Nullable)decodeSerializableValueDeserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer __attribute__((swift_name("decodeSerializableValue(deserializer:)")));
+
+/**
+ * Decodes a 16-bit short value.
+ * Corresponding kind is [PrimitiveKind.SHORT].
+ */
 - (int16_t)decodeShort __attribute__((swift_name("decodeShort()")));
+
+/**
+ * Decodes a string value.
+ * Corresponding kind is [PrimitiveKind.STRING].
+ */
 - (NSString *)decodeString __attribute__((swift_name("decodeString()")));
+
+/**
+ * Context of the current serialization process, including contextual and polymorphic serialization and,
+ * potentially, a format-specific configuration.
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
 @end
 
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * [SerializersModuleCollector] can introspect and accumulate content of any [SerializersModule] via [SerializersModule.dumpTo],
+ * using a visitor-like pattern: [contextual] and [polymorphic] functions are invoked for each registered serializer.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreSerializersModuleCollector")))
 @protocol BbnativesharedKotlinx_serialization_coreSerializersModuleCollector
 @required
-- (void)contextualKClass:(id<BbnativesharedKotlinKClass>)kClass provider:(id<BbnativesharedKotlinx_serialization_coreKSerializer> (^)(NSArray<id<BbnativesharedKotlinx_serialization_coreKSerializer>> *typeArgumentsSerializers))provider __attribute__((swift_name("contextual(kClass:provider:)")));
+
+/**
+ * Accept a provider, associated with generic [kClass] for contextual serialization.
+ */
+- (void)contextualKClass:(id<BbnativesharedKotlinKClass>)kClass provider:(id<BbnativesharedKotlinx_serialization_coreKSerializer> (^)(NSArray<id<BbnativesharedKotlinx_serialization_coreKSerializer>> *))provider __attribute__((swift_name("contextual(kClass:provider:)")));
+
+/**
+ * Accept a serializer, associated with [kClass] for contextual serialization.
+ */
 - (void)contextualKClass:(id<BbnativesharedKotlinKClass>)kClass serializer:(id<BbnativesharedKotlinx_serialization_coreKSerializer>)serializer __attribute__((swift_name("contextual(kClass:serializer:)")));
+
+/**
+ * Accept a serializer, associated with [actualClass] for polymorphic serialization.
+ */
 - (void)polymorphicBaseClass:(id<BbnativesharedKotlinKClass>)baseClass actualClass:(id<BbnativesharedKotlinKClass>)actualClass actualSerializer:(id<BbnativesharedKotlinx_serialization_coreKSerializer>)actualSerializer __attribute__((swift_name("polymorphic(baseClass:actualClass:actualSerializer:)")));
-- (void)polymorphicDefaultBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultDeserializerProvider:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy> _Nullable (^)(NSString * _Nullable className))defaultDeserializerProvider __attribute__((swift_name("polymorphicDefault(baseClass:defaultDeserializerProvider:)"))) __attribute__((deprecated("Deprecated in favor of function with more precise name: polymorphicDefaultDeserializer")));
-- (void)polymorphicDefaultDeserializerBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultDeserializerProvider:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy> _Nullable (^)(NSString * _Nullable className))defaultDeserializerProvider __attribute__((swift_name("polymorphicDefaultDeserializer(baseClass:defaultDeserializerProvider:)")));
-- (void)polymorphicDefaultSerializerBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultSerializerProvider:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy> _Nullable (^)(id value))defaultSerializerProvider __attribute__((swift_name("polymorphicDefaultSerializer(baseClass:defaultSerializerProvider:)")));
+
+/**
+ * Accept a default deserializer provider, associated with the [baseClass] for polymorphic deserialization.
+ *
+ * This function affect only deserialization process. To avoid confusion, it was deprecated and replaced with [polymorphicDefaultDeserializer].
+ * To affect serialization process, use [SerializersModuleCollector.polymorphicDefaultSerializer].
+ *
+ * [defaultDeserializerProvider] is invoked when no polymorphic serializers associated with the `className`
+ * in the scope of [baseClass] were found. `className` could be `null` for formats that support nullable class discriminators
+ * (currently only `Json` with `useArrayPolymorphism` set to `false`).
+ *
+ * [defaultDeserializerProvider] can be stateful and lookup a serializer for the missing type dynamically.
+ *
+ * @see SerializersModuleCollector.polymorphicDefaultDeserializer
+ * @see SerializersModuleCollector.polymorphicDefaultSerializer
+ */
+- (void)polymorphicDefaultBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultDeserializerProvider:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy> _Nullable (^)(NSString * _Nullable))defaultDeserializerProvider __attribute__((swift_name("polymorphicDefault(baseClass:defaultDeserializerProvider:)"))) __attribute__((deprecated("Deprecated in favor of function with more precise name: polymorphicDefaultDeserializer")));
+
+/**
+ * Accept a default deserializer provider, associated with the [baseClass] for polymorphic deserialization.
+ * [defaultDeserializerProvider] is invoked when no polymorphic serializers associated with the `className`
+ * in the scope of [baseClass] were found. `className` could be `null` for formats that support nullable class discriminators
+ * (currently only `Json` with `useArrayPolymorphism` set to `false`).
+ *
+ * Default deserializers provider affects only deserialization process. Serializers are accepted in the
+ * [SerializersModuleCollector.polymorphicDefaultSerializer] method.
+ *
+ * [defaultDeserializerProvider] can be stateful and lookup a serializer for the missing type dynamically.
+ */
+- (void)polymorphicDefaultDeserializerBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultDeserializerProvider:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy> _Nullable (^)(NSString * _Nullable))defaultDeserializerProvider __attribute__((swift_name("polymorphicDefaultDeserializer(baseClass:defaultDeserializerProvider:)")));
+
+/**
+ * Accept a default serializer provider, associated with the [baseClass] for polymorphic serialization.
+ * [defaultSerializerProvider] is invoked when no polymorphic serializers for `value` in the scope of [baseClass] were found.
+ *
+ * Default serializers provider affects only serialization process. Deserializers are accepted in the
+ * [SerializersModuleCollector.polymorphicDefaultDeserializer] method.
+ *
+ * [defaultSerializerProvider] can be stateful and lookup a serializer for the missing type dynamically.
+ */
+- (void)polymorphicDefaultSerializerBaseClass:(id<BbnativesharedKotlinKClass>)baseClass defaultSerializerProvider:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy> _Nullable (^)(id))defaultSerializerProvider __attribute__((swift_name("polymorphicDefaultSerializer(baseClass:defaultSerializerProvider:)")));
 @end
 
 __attribute__((swift_name("KotlinKDeclarationContainer")))
@@ -5421,10 +8190,42 @@ __attribute__((swift_name("KotlinKClass")))
 @property (readonly) NSString * _Nullable simpleName __attribute__((swift_name("simpleName")));
 @end
 
+
+/**
+ * Defines which classes and objects should have their serial name included in the json as so-called class discriminator.
+ *
+ * Class discriminator is a JSON field added by kotlinx.serialization that has [JsonBuilder.classDiscriminator] as a key (`type` by default),
+ * and class' serial name as a value (fully qualified name by default, can be changed with [SerialName] annotation).
+ *
+ * Class discriminator is important for serializing and deserializing [polymorphic class hierarchies](https://github.com/Kotlin/kotlinx.serialization/blob/master/docs/polymorphism.md#sealed-classes).
+ * Default [ClassDiscriminatorMode.POLYMORPHIC] mode adds discriminator only to polymorphic classes.
+ * This behavior can be changed to match various JSON schemas.
+ *
+ * @see JsonBuilder.classDiscriminator
+ * @see JsonBuilder.classDiscriminatorMode
+ * @see Polymorphic
+ * @see PolymorphicSerializer
+ */
 __attribute__((objc_subclassing_restricted))
 __attribute__((swift_name("Kotlinx_serialization_jsonClassDiscriminatorMode")))
 @interface BbnativesharedKotlinx_serialization_jsonClassDiscriminatorMode : BbnativesharedKotlinEnum<BbnativesharedKotlinx_serialization_jsonClassDiscriminatorMode *>
 + (instancetype)alloc __attribute__((unavailable));
+
+/**
+ * Defines which classes and objects should have their serial name included in the json as so-called class discriminator.
+ *
+ * Class discriminator is a JSON field added by kotlinx.serialization that has [JsonBuilder.classDiscriminator] as a key (`type` by default),
+ * and class' serial name as a value (fully qualified name by default, can be changed with [SerialName] annotation).
+ *
+ * Class discriminator is important for serializing and deserializing [polymorphic class hierarchies](https://github.com/Kotlin/kotlinx.serialization/blob/master/docs/polymorphism.md#sealed-classes).
+ * Default [ClassDiscriminatorMode.POLYMORPHIC] mode adds discriminator only to polymorphic classes.
+ * This behavior can be changed to match various JSON schemas.
+ *
+ * @see JsonBuilder.classDiscriminator
+ * @see JsonBuilder.classDiscriminatorMode
+ * @see Polymorphic
+ * @see PolymorphicSerializer
+ */
 + (instancetype)allocWithZone:(struct _NSZone *)zone __attribute__((unavailable));
 - (instancetype)initWithName:(NSString *)name ordinal:(int32_t)ordinal __attribute__((swift_name("init(name:ordinal:)"))) __attribute__((objc_designated_initializer)) __attribute__((unavailable));
 @property (class, readonly) BbnativesharedKotlinx_serialization_jsonClassDiscriminatorMode *none __attribute__((swift_name("none")));
@@ -5436,42 +8237,223 @@ __attribute__((swift_name("Kotlinx_serialization_jsonClassDiscriminatorMode")))
 
 
 /**
- * @note annotations
- *   kotlinx.serialization.ExperimentalSerializationApi
-*/
+ * Represents naming strategy — a transformer for serial names in a [Json] format.
+ * Transformed serial names are used for both serialization and deserialization.
+ * A naming strategy is always applied globally in the Json configuration builder
+ * (see [JsonBuilder.namingStrategy]).
+ *
+ * Actual transformation happens in the [serialNameForJson] function.
+ * It is possible to apply additional filtering inside the transformer using the `descriptor` parameter in [serialNameForJson].
+ *
+ * Original serial names are never used after transformation, so they are ignored in a Json input.
+ * If the original serial name is present in the Json input but transformed is not,
+ * [MissingFieldException] still would be thrown. If one wants to preserve the original serial name for deserialization,
+ * one should use the [JsonNames] annotation, as its values are not transformed.
+ *
+ * ### Common pitfalls in conjunction with other Json features
+ *
+ * * Due to the nature of kotlinx.serialization framework, naming strategy transformation is applied to all properties regardless
+ * of whether their serial name was taken from the property name or provided by @[SerialName] annotation.
+ * Effectively, it means one cannot avoid transformation by explicitly specifying the serial name.
+ *
+ * * Collision of the transformed name with any other (transformed) properties serial names or any alternative names
+ * specified with [JsonNames] will lead to a deserialization exception.
+ *
+ * * Naming strategies do not transform serial names of the types used for the polymorphism, as they always should be specified explicitly.
+ * Values from [JsonClassDiscriminator] or global [JsonBuilder.classDiscriminator] also are not altered.
+ *
+ * ### Controversy about using global naming strategies
+ *
+ * Global naming strategies have one key trait that makes them a debatable and controversial topic:
+ * They are very implicit. It means that by looking only at the definition of the class,
+ * it is impossible to say which names it will have in the serialized form.
+ * As a consequence, naming strategies are not friendly to refactorings. Programmer renaming `myId` to `userId` may forget
+ * to rename `my_id`, and vice versa. Generally, any tools one can imagine work poorly with global naming strategies:
+ * Find Usages/Rename in IDE, full-text search by grep, etc. For them, the original name and the transformed are two different things;
+ * changing one without the other may introduce bugs in many unexpected ways.
+ * The lack of a single place of definition, the inability to use automated tools, and more error-prone code lead
+ * to greater maintenance efforts for code with global naming strategies.
+ * However, there are cases where usage of naming strategies is inevitable, such as interop with an existing API or migrating a large codebase.
+ * Therefore, one should carefully weigh the pros and cons before considering adding global naming strategies to an application.
+ */
 __attribute__((swift_name("Kotlinx_serialization_jsonJsonNamingStrategy")))
 @protocol BbnativesharedKotlinx_serialization_jsonJsonNamingStrategy
 @required
+
+/**
+ * Accepts an original [serialName] (defined by property name in the class or [SerialName] annotation) and returns
+ * a transformed serial name which should be used for serialization and deserialization.
+ *
+ * Besides string manipulation operations, it is also possible to implement transformations that depend on the [descriptor]
+ * and its element (defined by [elementIndex]) currently being serialized.
+ * It is guaranteed that `descriptor.getElementName(elementIndex) == serialName`.
+ * For example, one can choose different transformations depending on [SerialInfo]
+ * annotations (see [SerialDescriptor.getElementAnnotations]) or element optionality (see [SerialDescriptor.isElementOptional]).
+ *
+ * Note that invocations of this function are cached for performance reasons.
+ * Caching strategy is an implementation detail and should not be assumed as a part of the public API contract, as it may be changed in future releases.
+ * Therefore, it is essential for this function to be pure: it should not have any side effects, and it should
+ * return the same String for a given [descriptor], [elementIndex], and [serialName], regardless of the number of invocations.
+ */
 - (NSString *)serialNameForJsonDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor elementIndex:(int32_t)elementIndex serialName:(NSString *)serialName __attribute__((swift_name("serialNameForJson(descriptor:elementIndex:serialName:)")));
 @end
 
+
+/**
+ * [CompositeEncoder] is a part of encoding process that is bound to a particular structured part of
+ * the serialized form, described by the serial descriptor passed to [Encoder.beginStructure].
+ *
+ * All `encode*` methods have `index` and `serialDescriptor` parameters with a strict semantics and constraints:
+ *   * `descriptor` is always the same as one used in [Encoder.beginStructure]. While this parameter may seem redundant,
+ *      it is required for efficient serialization process to avoid excessive field spilling.
+ *      If you are writing your own format, you can safely ignore this parameter and use one used in `beginStructure`
+ *      for simplicity.
+ *   * `index` of the element being encoded. This element at this index in the descriptor should be associated with
+ *      the one being written.
+ *
+ * The symmetric interface for the deserialization process is [CompositeDecoder].
+ *
+ * ### Not stable for inheritance
+ *
+ * `CompositeEncoder` interface is not stable for inheritance in 3rd party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreCompositeEncoder")))
 @protocol BbnativesharedKotlinx_serialization_coreCompositeEncoder
 @required
+
+/**
+ * Encodes a boolean [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.BOOLEAN] kind.
+ */
 - (void)encodeBooleanElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(BOOL)value __attribute__((swift_name("encodeBooleanElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a single byte [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.BYTE] kind.
+ */
 - (void)encodeByteElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(int8_t)value __attribute__((swift_name("encodeByteElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a 16-bit unicode character [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.CHAR] kind.
+ */
 - (void)encodeCharElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(unichar)value __attribute__((swift_name("encodeCharElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a 64-bit IEEE 754 floating point [value] associated with an element
+ * at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.DOUBLE] kind.
+ */
 - (void)encodeDoubleElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(double)value __attribute__((swift_name("encodeDoubleElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a 32-bit IEEE 754 floating point [value] associated with an element
+ * at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.FLOAT] kind.
+ */
 - (void)encodeFloatElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(float)value __attribute__((swift_name("encodeFloatElement(descriptor:index:value:)")));
+
+/**
+ * Returns [Encoder] for decoding an underlying type of a value class in an inline manner.
+ * Serializable value class is described by the [child descriptor][SerialDescriptor.getElementDescriptor]
+ * of given [descriptor] at [index].
+ *
+ * Namely, for the `@Serializable @JvmInline value class MyInt(val my: Int)`,
+ * and `@Serializable class MyData(val myInt: MyInt)` the following sequence is used:
+ * ```
+ * thisEncoder.encodeInlineElement(MyData.serializer.descriptor, 0).encodeInt(my)
+ * ```
+ *
+ * This method provides an opportunity for the optimization to avoid boxing of a carried value
+ * and its invocation should be equivalent to the following:
+ * ```
+ * thisEncoder.encodeSerializableElement(MyData.serializer.descriptor, 0, MyInt.serializer(), myInt)
+ * ```
+ *
+ * Current encoder may return any other instance of [Encoder] class, depending on provided descriptor.
+ * For example, when this function is called on Json encoder with descriptor that has
+ * `UInt.serializer().descriptor` at the given [index], the returned encoder is able
+ * to encode unsigned integers.
+ *
+ * Note that this function returns [Encoder] instead of the [CompositeEncoder]
+ * because value classes always have the single property.
+ * Calling [Encoder.beginStructure] on returned instance leads to an unspecified behavior and, in general, is prohibited.
+ *
+ * @see Encoder.encodeInline
+ * @see SerialDescriptor.getElementDescriptor
+ */
 - (id<BbnativesharedKotlinx_serialization_coreEncoder>)encodeInlineElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("encodeInlineElement(descriptor:index:)")));
+
+/**
+ * Encodes a 32-bit integer [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.INT] kind.
+ */
 - (void)encodeIntElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(int32_t)value __attribute__((swift_name("encodeIntElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a 64-bit integer [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.LONG] kind.
+ */
 - (void)encodeLongElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(int64_t)value __attribute__((swift_name("encodeLongElement(descriptor:index:value:)")));
 
 /**
+ * Delegates nullable [value] encoding of the type [T] to the given [serializer].
+ * [value] is associated with an element at the given [index] in [serial descriptor][descriptor].
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (void)encodeNullableSerializableElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index serializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeNullableSerializableElement(descriptor:index:serializer:value:)")));
+
+/**
+ * Delegates [value] encoding of the type [T] to the given [serializer].
+ * [value] is associated with an element at the given [index] in [serial descriptor][descriptor].
+ */
 - (void)encodeSerializableElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index serializer:(id<BbnativesharedKotlinx_serialization_coreSerializationStrategy>)serializer value:(id _Nullable)value __attribute__((swift_name("encodeSerializableElement(descriptor:index:serializer:value:)")));
+
+/**
+ * Encodes a 16-bit short [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.SHORT] kind.
+ */
 - (void)encodeShortElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(int16_t)value __attribute__((swift_name("encodeShortElement(descriptor:index:value:)")));
+
+/**
+ * Encodes a string [value] associated with an element at the given [index] in [serial descriptor][descriptor].
+ * The element at the given [index] should have [PrimitiveKind.STRING] kind.
+ */
 - (void)encodeStringElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index value:(NSString *)value __attribute__((swift_name("encodeStringElement(descriptor:index:value:)")));
+
+/**
+ * Denotes the end of the structure associated with current encoder.
+ * For example, composite encoder of JSON format will write
+ * a closing bracket in the underlying input and reduce the number of nesting for pretty printing.
+ */
 - (void)endStructureDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("endStructure(descriptor:)")));
 
 /**
+ * Whether the format should encode values that are equal to the default values.
+ * This method is used by plugin-generated serializers for properties with default values:
+ * ```
+ * @Serializable
+ * class WithDefault(val int: Int = 42)
+ * // serialize method
+ * if (value.int != 42 || output.shouldEncodeElementDefault(serialDesc, 0)) {
+ *    encoder.encodeIntElement(serialDesc, 0, value.int);
+ * }
+ * ```
+ *
+ * This method is never invoked for properties annotated with [EncodeDefault].
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (BOOL)shouldEncodeElementDefaultDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("shouldEncodeElementDefault(descriptor:index:)")));
+
+/**
+ * Context of the current serialization process, including contextual and polymorphic serialization and,
+ * potentially, a format-specific configuration.
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
 @end
 
@@ -5480,41 +8462,293 @@ __attribute__((swift_name("KotlinAnnotation")))
 @required
 @end
 
+
+/**
+ * Serial kind is an intrinsic property of [SerialDescriptor] that indicates how
+ * the corresponding type is structurally represented by its serializer.
+ *
+ * Kind is used by serialization formats to determine how exactly the given type
+ * should be serialized. For example, JSON format detects the kind of the value and,
+ * depending on that, may write it as a plain value for primitive kinds, open a
+ * curly brace '{' for class-like structures and square bracket '[' for list- and array- like structures.
+ *
+ * Kinds are used both during serialization, to serialize a value properly and statically, and
+ * to introspect the type structure or build serialization schema.
+ *
+ * Kind should match the structure of the serialized form, not the structure of the corresponding Kotlin class.
+ * Meaning that if serializable class `class IntPair(val left: Int, val right: Int)` is represented by the serializer
+ * as a single `Long` value, its descriptor should have [PrimitiveKind.LONG] without nested elements even though the class itself
+ * represents a structure with two primitive fields.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreSerialKind")))
 @interface BbnativesharedKotlinx_serialization_coreSerialKind : BbnativesharedBase
 - (NSUInteger)hash __attribute__((swift_name("hash()")));
 - (NSString *)description __attribute__((swift_name("description()")));
 @end
 
+
+/**
+ * [CompositeDecoder] is a part of decoding process that is bound to a particular structured part of
+ * the serialized form, described by the serial descriptor passed to [Decoder.beginStructure].
+ *
+ * Typically, for unordered data, [CompositeDecoder] is used by a serializer withing a [decodeElementIndex]-based
+ * loop that decodes all the required data one-by-one in any order and then terminates by calling [endStructure].
+ * Please refer to [decodeElementIndex] for example of such loop.
+ *
+ * All `decode*` methods have `index` and `serialDescriptor` parameters with a strict semantics and constraints:
+ *   * `descriptor` argument is always the same as one used in [Decoder.beginStructure].
+ *   * `index` of the element being decoded. For [sequential][decodeSequentially] decoding, it is always a monotonic
+ *      sequence from `0` to `descriptor.elementsCount` and for indexing-loop it is always an index that [decodeElementIndex]
+ *      has returned from the last call.
+ *
+ * The symmetric interface for the serialization process is [CompositeEncoder].
+ *
+ * ### Not stable for inheritance
+ *
+ * `CompositeDecoder` interface is not stable for inheritance in 3rd party libraries, as new methods
+ * might be added to this interface or contracts of the existing methods can be changed.
+ */
 __attribute__((swift_name("Kotlinx_serialization_coreCompositeDecoder")))
 @protocol BbnativesharedKotlinx_serialization_coreCompositeDecoder
 @required
+
+/**
+ * Decodes a boolean value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.BOOLEAN] kind.
+ */
 - (BOOL)decodeBooleanElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeBooleanElement(descriptor:index:)")));
+
+/**
+ * Decodes a single byte value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.BYTE] kind.
+ */
 - (int8_t)decodeByteElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeByteElement(descriptor:index:)")));
+
+/**
+ * Decodes a 16-bit unicode character value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.CHAR] kind.
+ */
 - (unichar)decodeCharElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeCharElement(descriptor:index:)")));
+
+/**
+ * Method to decode collection size that may be called before the collection decoding.
+ * Collection type includes [Collection], [Map] and [Array] (including primitive arrays).
+ * Method can return `-1` if the size is not known in advance, though for [sequential decoding][decodeSequentially]
+ * knowing precise size is a mandatory requirement.
+ */
 - (int32_t)decodeCollectionSizeDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("decodeCollectionSize(descriptor:)")));
+
+/**
+ * Decodes a 64-bit IEEE 754 floating point value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.DOUBLE] kind.
+ */
 - (double)decodeDoubleElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeDoubleElement(descriptor:index:)")));
+
+/**
+ *  Decodes the index of the next element to be decoded.
+ *  Index represents a position of the current element in the serial descriptor element that can be found
+ *  with [SerialDescriptor.getElementIndex].
+ *
+ *  If this method returns non-negative index, the caller should call one of the `decode*Element` methods
+ *  with a resulting index.
+ *  Apart from positive values, this method can return [DECODE_DONE] to indicate that no more elements
+ *  are left or [UNKNOWN_NAME] to indicate that symbol with an unknown name was encountered.
+ *
+ * Example of usage:
+ * ```
+ * class MyPair(i: Int, d: Double)
+ *
+ * object MyPairSerializer : KSerializer<MyPair> {
+ *     // ... other methods omitted
+ *
+ *    fun deserialize(decoder: Decoder): MyPair {
+ *        val composite = decoder.beginStructure(descriptor)
+ *        var i: Int? = null
+ *        var d: Double? = null
+ *        while (true) {
+ *            when (val index = composite.decodeElementIndex(descriptor)) {
+ *                0 -> i = composite.decodeIntElement(descriptor, 0)
+ *                1 -> d = composite.decodeDoubleElement(descriptor, 1)
+ *                DECODE_DONE -> break // Input is over
+ *                else -> error("Unexpected index: $index)
+ *            }
+ *        }
+ *        composite.endStructure(descriptor)
+ *        require(i != null && d != null)
+ *        return MyPair(i, d)
+ *    }
+ * }
+ * ```
+ * This example is a rough equivalent of what serialization plugin generates for serializable pair class.
+ *
+ * The need in such a loop comes from unstructured nature of most serialization formats.
+ * For example, JSON for the following input `{"d": 2.0, "i": 1}`, will first read `d` key with index `1`
+ * and only after `i` with the index `0`.
+ *
+ * A potential implementation of this method for JSON format can be the following:
+ * ```
+ * fun decodeElementIndex(descriptor: SerialDescriptor): Int {
+ *     // Ignore arrays
+ *     val nextKey: String? = myStringJsonParser.nextKey()
+ *     if (nextKey == null) return DECODE_DONE
+ *     return descriptor.getElementIndex(nextKey) // getElementIndex can return UNKNOWN_NAME
+ * }
+ * ```
+ *
+ * If [decodeSequentially] returns `true`, the caller might skip calling this method.
+ */
 - (int32_t)decodeElementIndexDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("decodeElementIndex(descriptor:)")));
+
+/**
+ * Decodes a 32-bit IEEE 754 floating point value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.FLOAT] kind.
+ */
 - (float)decodeFloatElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeFloatElement(descriptor:index:)")));
+
+/**
+ * Returns [Decoder] for decoding an underlying type of a value class in an inline manner.
+ * Serializable value class is described by the [child descriptor][SerialDescriptor.getElementDescriptor]
+ * of given [descriptor] at [index].
+ *
+ * Namely, for the `@Serializable @JvmInline value class MyInt(val my: Int)`,
+ * and `@Serializable class MyData(val myInt: MyInt)` the following sequence is used:
+ * ```
+ * thisDecoder.decodeInlineElement(MyData.serializer().descriptor, 0).decodeInt()
+ * ```
+ *
+ * This method provides an opportunity for the optimization to avoid boxing of a carried value
+ * and its invocation should be equivalent to the following:
+ * ```
+ * thisDecoder.decodeSerializableElement(MyData.serializer.descriptor, 0, MyInt.serializer())
+ * ```
+ *
+ * Current decoder may return any other instance of [Decoder] class, depending on the provided descriptor.
+ * For example, when this function is called on `Json` decoder with descriptor that has
+ * `UInt.serializer().descriptor` at the given [index], the returned decoder is able
+ * to decode unsigned integers.
+ *
+ * Note that this function returns [Decoder] instead of the [CompositeDecoder]
+ * because value classes always have the single property.
+ * Calling [Decoder.beginStructure] on returned instance leads to an unspecified behavior and, in general, is prohibited.
+ *
+ * @see Decoder.decodeInline
+ * @see SerialDescriptor.getElementDescriptor
+ */
 - (id<BbnativesharedKotlinx_serialization_coreDecoder>)decodeInlineElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeInlineElement(descriptor:index:)")));
+
+/**
+ * Decodes a 32-bit integer value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.INT] kind.
+ */
 - (int32_t)decodeIntElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeIntElement(descriptor:index:)")));
+
+/**
+ * Decodes a 64-bit integer value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.LONG] kind.
+ */
 - (int64_t)decodeLongElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeLongElement(descriptor:index:)")));
 
 /**
+ * Decodes nullable value of the type [T] with the given [deserializer].
+ *
+ * If value at given [index] was already decoded with previous [decodeSerializableElement] call with the same index,
+ * [previousValue] would contain a previously decoded value.
+ * This parameter can be used to aggregate multiple values of the given property to the only one.
+ * Implementation can safely ignore it and return a new value, efficiently using 'the last one wins' strategy,
+ * or apply format-specific aggregating strategies, e.g. appending scattered Protobuf lists to a single one.
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (id _Nullable)decodeNullableSerializableElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index deserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer previousValue:(id _Nullable)previousValue __attribute__((swift_name("decodeNullableSerializableElement(descriptor:index:deserializer:previousValue:)")));
 
 /**
+ * Checks whether the current decoder supports strictly ordered decoding of the data
+ * without calling to [decodeElementIndex].
+ * If the method returns `true`, the caller might skip [decodeElementIndex] calls
+ * and start invoking `decode*Element` directly, incrementing the index of the element one by one.
+ * This method can be called by serializers (either generated or user-defined) as a performance optimization,
+ * but there is no guarantee that the method will be ever called. Practically, it means that implementations
+ * that may benefit from sequential decoding should also support a regular [decodeElementIndex]-based decoding as well.
+ *
+ * Example of usage:
+ * ```
+ * class MyPair(i: Int, d: Double)
+ *
+ * object MyPairSerializer : KSerializer<MyPair> {
+ *     // ... other methods omitted
+ *
+ *    fun deserialize(decoder: Decoder): MyPair {
+ *        val composite = decoder.beginStructure(descriptor)
+ *        if (composite.decodeSequentially()) {
+ *            val i = composite.decodeIntElement(descriptor, index = 0) // Mind the sequential indexing
+ *            val d = composite.decodeIntElement(descriptor, index = 1)
+ *            composite.endStructure(descriptor)
+ *            return MyPair(i, d)
+ *        } else {
+ *            // Fallback to `decodeElementIndex` loop, refer to its documentation for details
+ *        }
+ *    }
+ * }
+ * ```
+ * This example is a rough equivalent of what serialization plugin generates for serializable pair class.
+ *
+ * Sequential decoding is a performance optimization for formats with strictly ordered schema,
+ * usually binary ones. Regular formats such as JSON or ProtoBuf cannot use this optimization,
+ * because e.g. in the latter example, the same data can be represented both as
+ * `{"i": 1, "d": 1.0}` and `{"d": 1.0, "i": 1}` (thus, unordered).
+ *
  * @note annotations
  *   kotlinx.serialization.ExperimentalSerializationApi
 */
 - (BOOL)decodeSequentially __attribute__((swift_name("decodeSequentially()")));
+
+/**
+ * Decodes value of the type [T] with the given [deserializer].
+ *
+ * Implementations of [CompositeDecoder] may use their format-specific deserializers
+ * for particular data types, e.g. handle [ByteArray] specifically if format is binary.
+ *
+ * If value at given [index] was already decoded with previous [decodeSerializableElement] call with the same index,
+ * [previousValue] would contain a previously decoded value.
+ * This parameter can be used to aggregate multiple values of the given property to the only one.
+ * Implementation can safely ignore it and return a new value, effectively using 'the last one wins' strategy,
+ * or apply format-specific aggregating strategies, e.g. appending scattered Protobuf lists to a single one.
+ */
 - (id _Nullable)decodeSerializableElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index deserializer:(id<BbnativesharedKotlinx_serialization_coreDeserializationStrategy>)deserializer previousValue:(id _Nullable)previousValue __attribute__((swift_name("decodeSerializableElement(descriptor:index:deserializer:previousValue:)")));
+
+/**
+ * Decodes a 16-bit short value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.SHORT] kind.
+ */
 - (int16_t)decodeShortElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeShortElement(descriptor:index:)")));
+
+/**
+ * Decodes a string value from the underlying input.
+ * The resulting value is associated with the [descriptor] element at the given [index].
+ * The element at the given index should have [PrimitiveKind.STRING] kind.
+ */
 - (NSString *)decodeStringElementDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor index:(int32_t)index __attribute__((swift_name("decodeStringElement(descriptor:index:)")));
+
+/**
+ * Denotes the end of the structure associated with current decoder.
+ * For example, composite decoder of JSON format will expect (and parse)
+ * a closing bracket in the underlying input.
+ */
 - (void)endStructureDescriptor:(id<BbnativesharedKotlinx_serialization_coreSerialDescriptor>)descriptor __attribute__((swift_name("endStructure(descriptor:)")));
+
+/**
+ * Context of the current decoding process, including contextual and polymorphic serialization and,
+ * potentially, a format-specific configuration.
+ */
 @property (readonly) BbnativesharedKotlinx_serialization_coreSerializersModule *serializersModule __attribute__((swift_name("serializersModule")));
 @end
 
